@@ -129,6 +129,8 @@ int cmd_tabs(ctx_t *c, int argc, char **argv) {
     if (argc) return usage_err(c, "tabs [close ID | --stats | --gc [--keep N] [--suspend]]");
     if (ctx_state(c)) return -1;
     if (gc) {
+        int agents_closed = ctx_agent_gc(c);
+        if (agents_closed) out_i(c, "agent_tabs_closed", agents_closed);
         long keep = 2;
         if (keeps && (parse_int(keeps, &keep) || keep < 1 || keep > 100)) return usage_err(c, "bad --keep");
         if (do_susp) {
@@ -180,6 +182,7 @@ int cmd_tabs(ctx_t *c, int argc, char **argv) {
         sb_puts(&jlist, ",\"title\":"); sb_jstrz(&jlist, dt);
         sb_puts(&jlist, ",\"context\":"); sb_jstrz(&jlist, bc);
         sb_printf(&jlist, ",\"current\":%s", is ? "true" : "false");
+        if (ctx_agent_active(c)) sb_printf(&jlist, ",\"yours\":%s", is ? "true" : "false");
         if (hib) sb_puts(&jlist, ",\"hibernated\":true");
         sb_putc(&jlist, '}');
         sb_printf(&tlist, "%s%c %s%s\t%s\t%s", tlist.n ? "\n" : "", is ? '*' : ' ', id ? id : "",
@@ -277,7 +280,7 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
         c->page_on = c->net_on = c->rt_on = 0;
         cdp_flush(&c->cdp, "*", NULL);
     }
-    if (c->have_st && c->st.target && !strcmp(c->st.target, tid)) { state_set(&c->st.target, NULL); state_save(&c->st); }
+    if (c->have_st && c->st.target && !strcmp(c->st.target, tid)) { state_set(&c->st.target, NULL); ctx_save_state(c); }
     out_t(c, "closed %s", tid);
     out_s(c, "id", tid);
     free(tid);

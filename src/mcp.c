@@ -1064,6 +1064,9 @@ int slim_mcp_serve(ctx_t *c, const char *memory_profile) {
     s.c = c; s.session = c->session; s.tab = c->tab; s.profile = memory_profile;
     s.port = c->port; s.timeout = c->timeout; s.timeout_set = c->timeout_set;
     unsetenv("SLIM_DEBUG");
+    /* One MCP connection is one agent: with SLIM_AGENT=auto it gets a tab of its own. */
+    const char *ag = getenv("SLIM_AGENT");
+    if (ag && !strcmp(ag, "auto")) { char b[32]; snprintf(b, sizeof b, "mcp-%d", (int)getpid()); setenv("SLIM_AGENT", b, 1); }
     c->json = 1;
     const char *lp = getenv("SLIM_MCP_LOG");
     if (lp && *lp && strcmp(lp, "0")) {

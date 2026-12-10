@@ -197,7 +197,7 @@ int cmd_download_dir(ctx_t *c, int argc, char **argv) {
     int r = ctx_call(c, 0, "Browser.setDownloadBehavior", p.p, NULL, NULL);
     sb_free(&p);
     if (r) return -1;
-    if (c->have_st) { state_set(&c->st.dldir, off ? NULL : rp); state_save(&c->st); }
+    if (c->have_st) { state_set(&c->st.dldir, off ? NULL : rp); ctx_save_state(c); }
     out_s(c, "dir", off ? NULL : rp);
     out_t(c, off ? "downloads: default behavior" : "downloads go to %s", rp);
     return 0;

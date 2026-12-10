@@ -117,3 +117,20 @@ is installed. Both are opt-in.
 - `suspend` drops the page's in-memory JavaScript state; the reloaded page comes back from the
   network, with its scroll position, not with what a script had built in memory. That is the
   same trade hibernation already had.
+
+## 6. Parallel agents on one browser: `SLIM_AGENT`
+
+cu gives every agent process its own tab. slimium now does too, opt-in:
+
+```sh
+SLIM_AGENT=checkout slimium nav https://app/checkout   # this agent's own tab, created on first use
+SLIM_AGENT=auto slimium ...   # agent = nearest ancestor that is not a shell (the harness process)
+SLIM_AGENT=auto slimium mcp   # each MCP connection is one agent
+slimium tabs --gc             # also closes the tabs of `auto` agents whose process exited
+```
+
+Each agent's current tab lives in `<state>/<session>.agent-<id>`; the session's own current tab
+is never moved by an agent. `tabs` marks the agent's tab with `"yours":true`. Measured: 8
+agents in parallel (nav, fill, click, read) on one browser: **8/8 in ~110 ms**; the same flow
+through cu-slim passes 1/6. Inside one shell script, give each worker a name
+(`SLIM_AGENT=w$i`): `auto` would see the script itself as the single agent.
