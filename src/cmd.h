@@ -14,6 +14,8 @@ typedef struct ctx {
     const char *session;
     int port;          /* --port: talk to any CDP browser (stateless) */
     const char *tab;   /* --tab ID (prefix ok) */
+    const char *context; /* --context NAME (named isolated browser context) */
+    int new_tab;       /* --new-tab: open a fresh tab for this command */
     int json, timeout, timeout_set, in_batch;
     /* lazily established */
     slim_state st; int have_st;

@@ -1,6 +1,7 @@
 /* Cookies, storage, emulation (persisted per session), downloads, console. */
 #include "cmd.h"
 #include "hold.h"
+#include "qa.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,20 +90,28 @@ int cmd_storage_clear(ctx_t *c, int argc, char **argv) {
 
 int cmd_viewport(ctx_t *c, int argc, char **argv) {
     const char *sc = opt_val(c, &argc, argv, "--scale");
+    if (!sc) sc = opt_val(c, &argc, argv, "--dpr");
     const char *ori = opt_val(c, &argc, argv, "--orientation");
     int mobile = opt_flag(&argc, argv, "--mobile");
+    int desktop = opt_flag(&argc, argv, "--desktop");
+    int portrait = opt_flag(&argc, argv, "--portrait");
+    int landscape = opt_flag(&argc, argv, "--landscape");
     int touch = opt_flag(&argc, argv, "--touch"), notouch = opt_flag(&argc, argv, "--no-touch");
     if (opt_done(c, &argc, argv)) return -1;
     if (ctx_state_reload(c)) return -1;
     slim_state *s = &c->st;
-    if (argc == 1 && !strcmp(argv[0], "reset")) {
-        if (sc || ori || mobile || touch || notouch) return usage_err(c, "viewport reset takes no options");
+    if (argc == 1 && (!strcmp(argv[0], "reset") || !strcmp(argv[0], "off"))) {
+        if (sc || ori || mobile || touch || notouch || desktop || portrait || landscape)
+            return usage_err(c, "viewport reset|off takes no options");
         s->vp_w = s->vp_h = 0; s->vp_scale = 0; s->vp_mobile = s->vp_orient = s->vp_touch = 0;
         state_set(&s->ua_preset, NULL);
         if (emu_commit(c)) return -1;
         out_t(c, "viewport reset");
         return 0;
     }
+    if (desktop) mobile = 0;
+    if (portrait && !ori) ori = "portrait";
+    if (landscape && !ori) ori = "landscape";
     long w = 0, h = 0; double scale = 0;
     const char *preset = NULL;
     if (argc == 1 && (!strcmp(argv[0], "mobile") || !strcmp(argv[0], "tablet") || !strcmp(argv[0], "desktop"))) {
@@ -205,8 +214,19 @@ static void remote_text(sbuf *b, jv o) {
 }
 
 int cmd_console(ctx_t *c, int argc, char **argv) {
+    const char *level = opt_val(c, &argc, argv, "--level");
+    const char *grep = opt_val(c, &argc, argv, "--grep");
+    const char *lims = opt_val(c, &argc, argv, "--limit");
+    const char *sins = opt_val(c, &argc, argv, "--since");
+    int clear_buf = opt_flag(&argc, argv, "--clear");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc) return usage_err(c, "console [--timeout MS]");
+    if (argc) return usage_err(c, "console [--level L] [--grep S] [--limit N] [--since N] [--clear] [--timeout MS]");
+    if (level || grep || lims || sins || clear_buf) {
+        long limit = 200, since = 0;
+        if (lims && (parse_int(lims, &limit) || limit < 1 || limit > 10000)) return usage_err(c, "bad --limit");
+        if (sins && (parse_int(sins, &since) || since < 0)) return usage_err(c, "bad --since");
+        return qa_console_read(c, level, grep, limit, since, clear_buf);
+    }
     int dur = c->timeout_set ? c->timeout : 1000;
     if (ctx_page(c)) return -1;
     cdp_flush(&c->cdp, c->sid, "Runtime.consoleAPICalled|Runtime.exceptionThrown|Log.entryAdded");

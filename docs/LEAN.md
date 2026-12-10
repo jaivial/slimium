@@ -1,0 +1,119 @@
+# Lean mode: one tab to one tab, ten tabs to ten tabs (2026-12-10)
+
+What changed, what it measures, and what it costs. The isolated footprint (`iso`) is
+`Pss_Anon + Pss_Shmem + the union of resident file pages` of the whole browser tree —
+see docs/BENCHMARKS.md for why raw PSS is not usable on a shared machine.
+
+Host: Fedora 45, kernel 7.3, 16 cores, 59 GB RAM. Engine: the `chrome-headless-shell` build
+Playwright already keeps in `~/.cache/ms-playwright` (156.0.8078.4) unless a full browser is
+asked for. Workload: the `bench/www` pages served on loopback, opened with `slimium open`,
+one `gov --once` pass (exactly what the detached governor does once the browser is quiet),
+then one `slim-memstat --crashpad` reading.
+
+## 1. A lean engine by default
+
+`slimium start` (and `slimium-chrome`, which is what cu runs) now prefers a
+`chrome-headless-shell` / `headless_shell` binary when the browser is headless and no named
+user profile is involved. It is the same Chromium, built for exactly this job: no browser
+UI, no toolbar, no profile-switcher, no WebUI renderers.
+
+| scenario | engine | iso before gov | iso after gov |
+| --- | --- | ---: | ---: |
+| 1 tab | full Chromium 158 | 404 MB | 166 MB |
+| 1 tab | **headless-shell** | 189 MB | **66 MB** |
+| 12 tabs | full Chromium 158 | 956 MB | 346 MB |
+| 12 tabs | **headless-shell** | 770 MB | **141 MB** |
+| 15 tabs | full Chromium 158 | — | 894 MB (old default) |
+| 15 tabs | **headless-shell** | 992 MB | **181 MB** |
+
+`SLIM_ENGINE_MODE=full` keeps the full browser; `--engine full` does the same;
+`SLIM_HEADLESS_CHROMIUM=/path/to/chrome-headless-shell` points at a different build;
+`SLIM_ENGINE_MODE=headless`/`--engine headless` forces the shell even when the machine has a
+display. Nothing changes for `--headful` or for a named user profile (`--user NAME`), which
+still get a full browser with a window.
+
+Rendering is the same browser: on 12 fixture pages at an identical viewport, 10 of them are
+**pixel-identical** to full Chromium 158 (text with web fonts, CSS, images, SVG, canvas,
+WebGL, and a 3864 px full-page capture), one differs on 0.27 % of pixels (subpixel text), and
+only native form controls (`<select>`, `<input type=file>`) differ, at 6 % — the shell draws
+them with its own theme.
+
+## 2. A leaner flag profile
+
+The `balanced` list carried the process model, the WebUI/extension removals and the
+PartitionAlloc knobs. It now also carries what the shell and 158 needed:
+
+- `--num-raster-threads=1`, `--skia-resource-cache-limit-mb=16`, `--skia-font-cache-limit-mb=2`,
+  `--gpu-program-cache-size-kb=512`, `--gpu-disk-cache-size-kb=512`,
+  `--enable-aggressive-domstorage-flushing`, `--no-unsandboxed-zygote`,
+  `--mute-audio`, `--disk-cache-size=1048576`;
+- `AudioServiceOutOfProcess`, `PdfOopif`, `HttpDiskCachePrewarming`,
+  `FontDataManagerPrewarming` off; `PartitionAllocMemoryPressureMonitor`,
+  `MemorySaverModeRenderTuning`, `V8FlushBytecode`/`BaselineCode`/`CodeBasedOnTime`/
+  `CodeBasedOnTabVisibility`, `CompressParkableStrings`, `IndexedDBCompressValuesWithSnappy`,
+  `ANGLETrimMemory`, `AggressiveShaderCacheLimits`, `FlushGpuChannelOnLayerTreeViewRelease`,
+  `VizBufferQueueDiscardOnVisibilityChange` on;
+- V8: `--memory-reducer-for-small-heaps --memory-reducer-delay-ms=2000
+  --lazy-new-space-shrinking` next to `--max-semi-space-size=1`.
+
+Every list stays in ONE `--enable-features` / `--disable-features` / `--js-flags`, because
+Chromium honours only the last of each, and a caller's items are merged rather than dropped.
+
+Two caller flags are dropped with a profile (`SLIM_KEEP_BG_FLAGS=1` keeps them):
+`--disable-renderer-backgrounding` and `--disable-backgrounding-occluded-windows`. They keep
+background tabs at foreground priority, which stops Chromium from purging their GPU buffers
+and Blink caches — they were costing more than they bought on a browser nobody is looking at.
+
+## 3. Deterministic parking: `suspend`
+
+Hibernation (`SLIM_GOV_HIBERNATE=N`) parks a tab as `about:blank` and restores it from its
+history entry; it is opt-in and it is asynchronous, so a reading taken at the wrong moment
+sees either the working set or the parked one. `suspend` is the deterministic version:
+
+```sh
+slimium tabs --stats              # open / active / hibernated / suspended, plus iso and pss
+slimium suspend --all-idle --keep 1   # close every idle tab's target, keep a transparent handle
+slimium suspend ID                # or one tab
+slimium wake ID                   # or just use it: `--tab ID` wakes it first
+slimium tabs --gc --suspend --keep 1  # what a governor pass would do, on demand
+```
+
+The handle lives in `<user-data-dir>/.slimium-suspended` (`<id> <context> <sx> <sy> <url>⇥<title>`)
+and `tabs` lists those tabs with `"suspended":true` and their real URL and title. A command on
+such a tab recreates the target, waits for load, restores the scroll position and runs — no
+race, because the CLI does it inside the same command that needs the page.
+
+Measured, the same 12-tab flow: **141 MB** live (one governor pass), **111 MB** with the 10
+oldest suspended, **100 MB** in `max`. A 15-tab flow: 181 MB live, and 428 MB peak for the
+whole run that opened all fifteen.
+
+## 4. Through cu
+
+`cu-slim` (`tests/cu/cu-slim`) runs cu on `slimium-chrome`, so it gets the lean engine and the
+lean profile without any env: 12 tabs, measured with `tests/cu/ram-cu.sh`:
+
+| | before the governor | after a pass |
+| --- | ---: | ---: |
+| cu + slimium 0.3.2 (full Chromium) | 463 MB iso / 455 PSS | 218 MB iso / 210 PSS |
+| cu + slimium (lean, headless shell) | **322 MB iso / 317 PSS** | 230 MB iso / 225 PSS |
+
+Before the governor the lean engine is **-30 %**. After a pass the two converge, because a
+pass evicts the same code pages in both and cu keeps its tabs attached, so nothing is parked.
+What is left to win through cu is the parking: `cu tabs --gc` closes what cu owns (by TTL and
+cap), and `slimium suspend` frees the rest.
+
+`CU_LEAN=1` in cu's own environment applies the same process model and caches when cu runs a
+stock Chromium instead of slimium; `CU_PREFER_SLIMIUM=1` makes cu pick `slimium-chrome` when it
+is installed. Both are opt-in.
+
+## 5. What it costs
+
+- A single renderer (`--renderer-process-limit=1`) has always been part of the profile: a
+  renderer crash takes every tab with it. Do not use it as a hardened daily browser.
+- One raster thread is slower on a page that repaints a lot; captures keep the compositor's
+  frame-rate limit, so a screenshot still waits for the next frame.
+- The shell has no `<select>` popup of its own and its own form-control theme (the 6 % above).
+  `select` still sets the value through the DOM, and `check`/`fill`/`type` are unaffected.
+- `suspend` drops the page's in-memory JavaScript state; the reloaded page comes back from the
+  network, with its scroll position, not with what a script had built in memory. That is the
+  same trade hibernation already had.

@@ -40,7 +40,15 @@
 
 typedef struct { pid_t pid; unsigned long long start, ticks; } pinfo;
 /* ours: we attached to it and have not seen our detach yet (its attach events are ours) */
-typedef struct { char id[48]; long long last; int hib, attached, seen, want, ours; long long entry; } tabrec;
+typedef struct {
+    char id[48];
+    long long last, hib_at, woke;
+    int hib, attached, seen, want, ours;
+    long long entry;
+    long scroll_x, scroll_y;
+    char url[512];
+    char title[192];
+} tabrec;
 typedef struct { pid_t ppid; unsigned long long ticks, start; char state; char comm[16]; } pst;
 
 typedef struct {
@@ -490,6 +498,13 @@ static int cdp_up(gov_t *g) {
 /* A session's emulation keeper (docs/EMULATION.md) stays attached to every tab, so "attached" no
  * longer means a client uses the tab. It marks itself in <udd>/.slimium-keeper; hibernated tabs are
  * then listed in <udd>/.slimium-hibernated and the next command for such a tab restores it itself. */
+/* Parking an attached tab is safe only when its client restores it before using it
+ * (slimium's CLI and cu both do). Opt in with SLIM_GOV_HIBERNATE_ATTACHED=1. */
+static int hibernate_attached(void) {
+    const char *e = getenv("SLIM_GOV_HIBERNATE_ATTACHED");
+    return e && *e && strcmp(e, "0");
+}
+
 static int keeper_on(gov_t *g) {
     char p[PATH_MAX], b[64];
     if (!g->cfg->udd || !*g->cfg->udd) return 0;
@@ -504,7 +519,11 @@ static void hib_file(gov_t *g) {
     char p[PATH_MAX];
     snprintf(p, sizeof p, "%s/.slimium-hibernated", g->cfg->udd);
     sbuf b = {0};
-    for (int i = 0; i < g->ntabs; i++) if (g->tabs[i].hib) sb_printf(&b, "%s %lld\n", g->tabs[i].id, g->tabs[i].entry);
+    for (int i = 0; i < g->ntabs; i++) {
+        if (!g->tabs[i].hib) continue;
+        sb_printf(&b, "%s %lld %ld %ld %s\t%s\n", g->tabs[i].id, g->tabs[i].entry,
+                  g->tabs[i].scroll_x, g->tabs[i].scroll_y, g->tabs[i].url, g->tabs[i].title);
+    }
     if (b.n) write_file(p, b.p, b.n, 1); else unlink(p);
     sb_free(&b);
 }
@@ -541,8 +560,8 @@ static void tab_event(gov_t *g, jv m, jv pr) {
         else if (r->hib && att && !r->attached) r->want = 1;   /* a client came for it */
         r->attached = att;
         if (t >= g->quiet_until) r->last = t;
-        /* someone else navigated it (our own about:blank navigation reports the old URL first) */
-        if (r->hib && t >= g->quiet_until && url && strcmp(url, "about:blank")) {
+        /* someone else navigated/restored it (ignore stale old-URL events during our own attach) */
+        if (r->hib && !r->ours && t >= r->hib_at + 200 && url && strcmp(url, "about:blank")) {
             r->hib = 0;
             hib_file(g);
             ev_t e; ev_new(g, &e, "restore"); ev_s(&e, "tab", r->id); ev_s(&e, "by", "client"); ev_i(&e, "ok", 1); ev_end(g, &e);
@@ -579,20 +598,70 @@ static int restore_tab(gov_t *g, tabrec *t) {
         snprintf(p, sizeof p, "{\"entryId\":%lld}", t->entry);
         ok = cdp_call(&g->cdp, sid, "Page.navigateToHistoryEntry", p, 5000, NULL, NULL) == 0;
         cdp_detach(&g->cdp, sid, 2000);
+        if (keeper_on(g)) t->ours = 0;
     }
     free(sid);
-    t->hib = t->want = 0; t->last = now_ms();
+    t->hib = t->want = 0; t->last = t->woke = now_ms();
     hib_file(g);
     g->quiet_until = now_ms() + 1500;
     ev_t e; ev_new(g, &e, "restore"); ev_s(&e, "tab", t->id); ev_i(&e, "ok", ok); ev_end(g, &e);
     return ok;
 }
 
-/* A client attached to a hibernated tab: bring its page back. */
+/* A client attached to a hibernated tab: bring its page back.
+ * When the session keeper is active it stays attached to every tab, so ignore
+ * `attached` there. And when hibernating attached tabs is on
+ * (SLIM_GOV_HIBERNATE_ATTACHED), the client restores them itself before it uses
+ * them -- cu's `hibernate::wake`, slimium's `ctx_page` -- so a mere attach
+ * (cu's dialog watcher and console injector attach all the time) must not undo
+ * the work. `all` (governor exit) restores everything. */
 static void restore_check(gov_t *g, int all) {
     if (g->cfg->hibernate <= 0 || (!all && now_ms() < g->quiet_until)) return;
-    for (int i = 0; i < g->ntabs; i++)
-        if (g->tabs[i].hib && (all || g->tabs[i].attached || g->tabs[i].want) && cdp_up(g) == 0) restore_tab(g, &g->tabs[i]);
+    int kp = all ? 0 : keeper_on(g);
+    int self_wake = hibernate_attached();
+    for (int i = 0; i < g->ntabs; i++) {
+        tabrec *t = &g->tabs[i];
+        if (!t->hib) continue;
+        int wanted = all || (!kp && !self_wake && t->attached) || (!self_wake && t->want);
+        if (wanted && cdp_up(g) == 0) restore_tab(g, t);
+    }
+}
+
+/* Return 1 if `url` matches any comma-separated token in SLIMIUM_PINNED_ORIGINS
+ * (default: WhatsApp Web, YouTube Studio, Figma Design) so long-lived sessions are
+ * never hibernated behind an agent's back. Set SLIMIUM_PINNED_ORIGINS=none to disable. */
+static int is_pinned_url(const char *url) {
+    if (!url) return 0;
+    const char *env = getenv("SLIMIUM_PINNED_ORIGINS");
+    if (!env) env = "web.whatsapp.com,studio.youtube.com,figma.com/design";
+    if (!*env || !strcmp(env, "none")) return 0;
+    const char *p = env;
+    while (*p) {
+        while (*p == ',' || *p == ' ') p++;
+        const char *q = p;
+        while (*q && *q != ',') q++;
+        size_t len = (size_t)(q - p);
+        while (len > 0 && p[len - 1] == ' ') len--;
+        if (len > 0) {
+            char tok[128];
+            if (len >= sizeof tok) len = sizeof tok - 1;
+            memcpy(tok, p, len);
+            tok[len] = 0;
+            if (strstr(url, tok)) return 1;
+        }
+        p = *q ? q + 1 : q;
+    }
+    return 0;
+}
+
+static void clean_field(char *dst, size_t cap, const char *src) {
+    if (!src) { dst[0] = 0; return; }
+    size_t k = 0;
+    for (; *src && k + 1 < cap; src++) {
+        char ch = *src;
+        dst[k++] = (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+    }
+    dst[k] = 0;
 }
 
 static int hibernate_tab(gov_t *g, tabrec *t) {
@@ -605,31 +674,82 @@ static int hibernate_tab(gov_t *g, tabrec *t) {
         char path[48];
         snprintf(path, sizeof path, "entries.%lld", (long long)json_get_num(res, "currentIndex", -1));
         char *url = json_get(res, path, &ent) ? json_get_str(ent, "url") : NULL;
-        if (url && (!strncmp(url, "http", 4) || !strncmp(url, "file:", 5))) {
+        char *title = url ? json_get_str(ent, "title") : NULL;
+        if (url && is_pinned_url(url)) {
+            ev_t e; ev_new(g, &e, "pin_skip"); ev_s(&e, "tab", t->id); ev_s(&e, "url", url); ev_end(g, &e);
+        } else if (url && (!strncmp(url, "http", 4) || !strncmp(url, "file:", 5))) {
             t->entry = (long long)json_get_num(ent, "id", -1);
+            t->scroll_x = t->scroll_y = 0;
+            char *sresp = NULL; jv sres;
+            if (cdp_call(&g->cdp, sid, "Runtime.evaluate",
+                         "{\"expression\":\"[Math.round(window.scrollX||0),Math.round(window.scrollY||0)]\",\"returnByValue\":true}",
+                         1500, &sresp, &sres) == 0) {
+                t->scroll_x = (long)json_get_num(sres, "result.value.0", 0);
+                t->scroll_y = (long)json_get_num(sres, "result.value.1", 0);
+                free(sresp);
+            }
             if (t->entry >= 0 && cdp_call(&g->cdp, sid, "Page.navigate", "{\"url\":\"about:blank\"}", 5000, NULL, NULL) == 0) {
-                t->hib = 1; ok = 1;
+                t->hib = 1; t->hib_at = now_ms(); ok = 1;
+                clean_field(t->url, sizeof t->url, url);
+                clean_field(t->title, sizeof t->title, title);
                 ev_t e; ev_new(g, &e, "hibernate"); ev_s(&e, "tab", t->id); ev_s(&e, "url", url); ev_end(g, &e);
             }
         }
-        free(url); free(resp);
+        free(title); free(url); free(resp);
     }
     cdp_detach(&g->cdp, sid, 2000);
+    if (keeper_on(g)) t->ours = 0;
     free(sid);
     return ok;
 }
 
+/* Populate g->tabs from Target.getTargets so hibernate_pass can act BEFORE gc_pass. */
+static void sync_targets(gov_t *g) {
+    char *resp; jv res, arr, t;
+    size_t pos = 0;
+    if (cdp_call(&g->cdp, NULL, "Target.getTargets", NULL, 5000, &resp, &res) != 0) return;
+    if (json_get(res, "targetInfos", &arr)) {
+        while (json_next(arr, &pos, NULL, &t)) {
+            if (!json_streq_path(t, "type", "page")) continue;
+            char *id = json_get_str(t, "targetId");
+            tabrec *tr = id ? tab_get(g, id, 1) : NULL;
+            if (tr && !tr->seen) {
+                jv a;
+                tr->seen = 1;
+                tr->attached = json_get(t, "attached", &a) && json_bool(a);
+            }
+            free(id);
+        }
+    }
+    free(resp);
+}
+
 /* Hibernate page tabs beyond the K most recently active (untouched >= hib_min_s, no client). */
 static int hibernate_pass(gov_t *g, int ignore_age) {
+    sync_targets(g);
     int idx[MAXTABS], n = 0, done = 0;
     for (int i = 0; i < g->ntabs; i++) if (g->tabs[i].seen) idx[n++] = i;
     for (int i = 1; i < n; i++)    /* most recent first */
         for (int j = i; j > 0 && g->tabs[idx[j]].last > g->tabs[idx[j - 1]].last; j--) { int x = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = x; }
     long long t = now_ms();
     int kp = keeper_on(g);
-    for (int i = g->cfg->hibernate; i < n; i++) {
+    int min_s = g->cfg->hib_min_s;
+    /* When many tabs (>6) accumulate, tighten idle window to 10 s unless explicitly configured. */
+    if (!ignore_age && n > 6 && min_s > 10 && !getenv("SLIM_GOV_HIBERNATE_MIN_S")) min_s = 10;
+    int keep = g->cfg->hibernate;
+    /* With 10+ tabs open, keep only 1 hot tab by default unless SLIM_GOV_HIBERNATE was set. */
+    if (n >= 10 && keep > 1 && !getenv("SLIM_GOV_HIBERNATE")) keep = 1;
+    long long protect = (long long)min_s * 1000;
+    if (protect < 1500) protect = 1500;   /* never re-park a tab a client just brought back */
+    for (int i = keep; i < n; i++) {
         tabrec *r = &g->tabs[idx[i]];
-        if (r->hib || (r->attached && !kp) || (!ignore_age && t - r->last < (long long)g->cfg->hib_min_s * 1000)) continue;
+        long long newest = r->woke > r->last ? r->woke : r->last;
+        if (r->hib || (!ignore_age && t - newest < protect)) continue;
+        /* An attached tab belongs to a client that is still connected. Park it only when that
+         * client restores it before using it: slimium's own CLI does (it checks
+         * <udd>/.slimium-hibernated in ctx_page, before the race), and so does cu since its
+         * `hibernate::wake`. Opt in with SLIM_GOV_HIBERNATE_ATTACHED=1 (cu-slim sets it). */
+        if (r->attached && !kp && !hibernate_attached()) continue;
         done += hibernate_tab(g, r);
     }
     g->quiet_until = now_ms() + 1500;
@@ -640,12 +760,13 @@ static int hibernate_pass(gov_t *g, int ignore_age) {
 /* Memory.simulatePressureNotification critical on the browser and every page, then
  * HeapProfiler.collectGarbage on every page. (Never Memory.forciblyPurgeJavaScriptMemory: it
  * destroys the page's V8 contexts.) */
-static void gc_pass(gov_t *g, slim_gov_pass *r) {
+static void gc_pass(gov_t *g, slim_gov_pass *r, int clear_cache) {
     static const char crit[] = "{\"level\":\"critical\"}";
     if (cdp_up(g)) { ev_msg(g, "no-cdp", "why", "DevTools not reachable"); return; }
     r->pressure = cdp_call(&g->cdp, NULL, "Memory.simulatePressureNotification", crit, 5000, NULL, NULL) == 0;
     char *resp; jv res, arr, t;
     size_t pos = 0;
+    int cleared = 0;
     if (cdp_call(&g->cdp, NULL, "Target.getTargets", NULL, 5000, &resp, &res) == 0) {
         if (json_get(res, "targetInfos", &arr))
             while (json_next(arr, &pos, NULL, &t)) {
@@ -657,9 +778,14 @@ static void gc_pass(gov_t *g, slim_gov_pass *r) {
                     tr->seen = 1; tr->attached = json_get(t, "attached", &a) && json_bool(a);
                 }
                 if (tr && !tr->hib) tr->ours = 1;
-                if (id && !(tr && tr->hib) && cdp_attach(&g->cdp, id, 5000, &sid) == 0) {
+                if (id && cdp_attach(&g->cdp, id, 5000, &sid) == 0) {
+                    if (clear_cache && !cleared) {
+                        cdp_call(&g->cdp, sid, "Network.clearBrowserCache", NULL, 3000, NULL, NULL);
+                        cleared = 1;
+                    }
                     cdp_call(&g->cdp, sid, "Memory.simulatePressureNotification", crit, 5000, NULL, NULL);
-                    if (cdp_call(&g->cdp, sid, "HeapProfiler.collectGarbage", NULL, 10000, NULL, NULL) == 0) r->tabs_gc++;
+                    if (cdp_call(&g->cdp, sid, "HeapProfiler.collectGarbage", NULL, 10000, NULL, NULL) == 0 && !(tr && tr->hib))
+                        r->tabs_gc++;
                     cdp_detach(&g->cdp, sid, 2000);
                 }
                 free(sid); free(id);
@@ -689,10 +815,27 @@ static void do_pass(gov_t *g, slim_gov_pass *r, int gc, int hib, int rec, int ig
     memset(r, 0, sizeof *r);
     r->iso_before_kb = r->iso_after_kb = -1;
     if (g->cfg->measure) measure(g, &r->iso_before_kb, &r->anon_before_kb, &r->file_before_kb);
-    if (gc && g->cfg->gc && g->cfg->port >= 0) gc_pass(g, r);
-    if (hib && g->cfg->hibernate > 0 && g->cfg->port >= 0 && cdp_up(g) == 0) r->hibernated = hibernate_pass(g, ignore_age);
-    if (rec && g->cfg->reclaim_s > 0 && !g->reclaim_off) reclaim(g, r);
-    if (g->cfg->hibernate <= 0) cdp_done(g);   /* no connection held between passes */
+    /* Hibernate BEFORE GC so dead DOM/Canvas/V8 objects from hibernated tabs are collected
+     * immediately instead of sitting uncollected in the renderer heap! */
+    if (hib && g->cfg->hibernate > 0 && g->cfg->port >= 0 && cdp_up(g) == 0) {
+        r->hibernated = hibernate_pass(g, ignore_age);
+        if (r->hibernated > 0) sleep_ms(300);
+    }
+    if (gc && g->cfg->gc && g->cfg->port >= 0) {
+        gc_pass(g, r, 1);
+        if (r->hibernated > 0) {
+            /* Second GC + critical pressure cycle breaks Oilpan<->V8 wrapper cycles and
+             * triggers PartitionAlloc slot-span decommit after mass hibernation. */
+            slim_gov_pass second = {0};
+            sleep_ms(350);
+            gc_pass(g, &second, 0);
+        }
+    }
+    if (g->cfg->hibernate <= 0) {
+        cdp_done(g);   /* close CDP BEFORE reclaim so socket teardown does not refault ELF pages */
+        if (rec) sleep_ms(50);
+    }
+    if (rec && g->cfg->reclaim_s > 0 && !g->reclaim_off) { reclaim(g, r); record_libs(g); }
     r->procs = g->n;
     if (g->cfg->measure) measure(g, &r->iso_after_kb, &r->anon_after_kb, &r->file_after_kb);
     r->ms = (long)(now_ms() - t0);
@@ -714,7 +857,8 @@ int slim_gov_once(slim_gov_cfg *cfg, slim_gov_pass *r) {
     scan_tree(g);
     slim_gov_pass a;
     do_pass(g, &a, 1, cfg->hibernate > 0, 0, 1);
-    sleep_ms(1500);   /* let the GC/purge settle */
+    cdp_done(g);      /* close CDP BEFORE settle + reclaim so browser stays completely idle */
+    sleep_ms(1500);   /* let the GC/purge and socket close settle */
     do_pass(g, r, 0, 0, 1, 1);
     r->iso_before_kb = a.iso_before_kb; r->anon_before_kb = a.anon_before_kb; r->file_before_kb = a.file_before_kb;
     r->tabs_gc = a.tabs_gc; r->pressure = a.pressure; r->hibernated = a.hibernated; r->ms += a.ms + 1500;
@@ -754,6 +898,10 @@ int slim_gov_run(slim_gov_cfg *cfg) {
      * own background blips (timers, refaults after a reclaim) stay below busy_ms, so they do
      * not re-run the GC pass. */
     long long tprev = now_ms(), idle_since = now_ms(), last_reclaim = 0, grace_until = 0, last_gc = 0;
+    /* A tab touched in the last moments is not parked (see hibernate_pass); when a pass parks
+     * nothing because of that, try again once that window has passed instead of waiting for the
+     * next GC pass, which may never come. */
+    long long hib_retry = 0;
     double busy_gc = 1e9;
     int idle = 0;
     /* back: the reclaim's back-off. Evicting the engine's code pays when it stays out. A
@@ -828,11 +976,22 @@ int slim_gov_run(slim_gov_cfg *cfg) {
         if (!gc && !rec && quiet && cfg->reclaim_s > 0 && !g->reclaim_off && cfg->grow_mb > 0 &&
             t - last_reclaim >= (long long)cfg->min_s * 1000 * back && (grown = file_growth(g)) >= (long)cfg->grow_mb * 1024)
             rec = 2;   /* adaptive: the page cache came back */
-        if (!gc && !rec) continue;
+        if (!gc && !rec) {
+            if (cfg->hibernate > 0 && quiet && hib_retry && t >= hib_retry) {
+                slim_gov_pass hr;
+                do_pass(g, &hr, 0, 1, 0, 0);
+                hib_retry = hr.hibernated ? 0 : now_ms() + 2000;
+                if (hr.hibernated) grace_until = now_ms() + 1500;
+            }
+            continue;
+        }
         slim_gov_pass r;
         do_pass(g, &r, gc, gc && quiet, rec, 0);
         if (gc && !quiet) { ev_new(g, &e, "grown-gc"); ev_kb(&e, "anon_growth", grew); ev_end(g, &e); }
-        if (gc) { busy_gc = 0; last_gc = now_ms(); anon_base = tree_anon_kb(g); }
+        if (gc) {
+            busy_gc = 0; last_gc = now_ms(); anon_base = tree_anon_kb(g);
+            if (cfg->hibernate > 0 && !r.hibernated) hib_retry = now_ms() + 2000;
+        }
         if (rec) {
             last_reclaim = now_ms(); record_libs(g);
             if (!called_for && back * 2 <= cfg->back_max) back *= 2;
@@ -860,16 +1019,16 @@ static long envl(const char *k, long def, long lo, long hi) {
 void slim_gov_defaults(slim_gov_cfg *g) {
     memset(g, 0, sizeof *g);
     g->port = -1;
-    g->idle_ms = (int)envl("SLIM_GOV_IDLE_MS", 5000, 0, 86400000);
-    g->reclaim_s = (int)envl("SLIM_GOV_RECLAIM_S", 30, 0, 86400);
+    g->idle_ms = (int)envl("SLIM_GOV_IDLE_MS", 3000, 0, 86400000);
+    g->reclaim_s = (int)envl("SLIM_GOV_RECLAIM_S", 20, 0, 86400);
     g->gc = (int)envl("SLIM_GOV_GC", 1, 0, 1);
     g->hibernate = (int)envl("SLIM_GOV_HIBERNATE", 0, 0, 1000);
-    g->hib_min_s = (int)envl("SLIM_GOV_HIBERNATE_MIN_S", 120, 0, 86400 * 30);
+    g->hib_min_s = (int)envl("SLIM_GOV_HIBERNATE_MIN_S", 45, 0, 86400 * 30);
     g->busy_ms = (int)envl("SLIM_GOV_BUSY_MS", 1000, 0, 86400000);
-    g->quiet_s = (int)envl("SLIM_GOV_QUIET_S", 30, 0, 86400);
-    g->gc_grow_mb = (int)envl("SLIM_GOV_GC_GROW_MB", 256, 0, 1 << 20);
-    g->busy_grow_mb = (int)envl("SLIM_GOV_BUSY_GROW_MB", 1024, 0, 1 << 20);
-    g->back_max = (int)envl("SLIM_GOV_RECLAIM_BACK_MAX", 64, 1, 4096);
+    g->quiet_s = (int)envl("SLIM_GOV_QUIET_S", 10, 0, 86400);
+    g->gc_grow_mb = (int)envl("SLIM_GOV_GC_GROW_MB", 64, 0, 1 << 20);
+    g->busy_grow_mb = (int)envl("SLIM_GOV_BUSY_GROW_MB", 256, 0, 1 << 20);
+    g->back_max = (int)envl("SLIM_GOV_RECLAIM_BACK_MAX", 8, 1, 4096);
     g->grow_mb = (int)envl("SLIM_GOV_RECLAIM_GROW_MB", 24, 0, 1 << 20);
     g->min_s = (int)envl("SLIM_GOV_RECLAIM_MIN_S", 5, 0, 86400);
     g->idle_cpu = 5;

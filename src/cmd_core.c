@@ -2,12 +2,14 @@
 #include "cmd.h"
 #include "hold.h"
 #include "interact.h"
+#include "qa.h"
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 int usage_err(ctx_t *c, const char *fmt, ...) {
     char tmp[400];
@@ -212,7 +214,13 @@ int ctx_resolve_target(ctx_t *c, const char *prefix, char **tid) {
         else free(id);
     }
     free(resp);
-    if (n == 0) { free(found); return slim_seterr("no tab with id '%s'", prefix); }
+    if (n == 0) {
+        free(found);
+        int w = qa_wake_if_suspended(c, prefix, &found);
+        if (w < 0) return -1;
+        if (w > 0) { *tid = found; return 0; }
+        return slim_seterr("no tab with id '%s'", prefix);
+    }
     if (n > 1) { free(found); return slim_seterr("tab id prefix '%s' is ambiguous", prefix); }
     *tid = found;
     return 0;
@@ -288,44 +296,100 @@ int ctx_page(ctx_t *c) {
     if (c->sid) return 0;
     if (ctx_browser(c)) return -1;
     char *want = NULL;
-    if (c->tab) { if (ctx_resolve_target(c, c->tab, &want)) return -1; }
-    else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
-    if (want && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
-        if (c->tab) { free(want); return -1; }
-        free(want); want = NULL; /* stale current tab: fall back */
-    }
-    if (!want) {
-        char *resp; jv arr, t; size_t pos = 0;
-        if (ctx_targets(c, &resp, &arr)) return -1;
-        while (json_next(arr, &pos, NULL, &t)) if (is_page(t)) { want = json_get_str(t, "targetId"); break; }
-        free(resp);
+    if (c->new_tab || c->context) {
+        char *bctx = NULL;
+        if (c->context && qa_context_resolve(c, c->context, 1, &bctx)) return -1;
+        if (!c->new_tab && bctx) {
+            /* Reuse existing tab in named context if one exists */
+            char *resp; jv arr, t; size_t pos = 0;
+            if (ctx_targets(c, &resp, &arr) == 0) {
+                while (json_next(arr, &pos, NULL, &t)) {
+                    if (!is_page(t)) continue;
+                    char *bc = json_get_str(t, "browserContextId");
+                    if (bc && !strcmp(bc, bctx)) { want = json_get_str(t, "targetId"); free(bc); break; }
+                    free(bc);
+                }
+                free(resp);
+            }
+        }
         if (!want) {
-            jv res;
-            if (cdp_call(&c->cdp, NULL, "Target.createTarget", "{\"url\":\"about:blank\"}", c->timeout, &resp, &res)) return -1;
+            sbuf p = {0};
+            sb_puts(&p, "{\"url\":\"about:blank\"");
+            if (bctx) { sb_puts(&p, ",\"browserContextId\":"); sb_jstrz(&p, bctx); }
+            sb_putc(&p, '}');
+            char *resp; jv res;
+            int r = cdp_call(&c->cdp, NULL, "Target.createTarget", p.p, c->timeout, &resp, &res);
+            sb_free(&p); free(bctx);
+            if (r) return -1;
             want = json_get_str(res, "targetId");
             free(resp);
             if (!want) return slim_seterr("could not create a tab");
-        }
+        } else free(bctx);
+        c->new_tab = 0;
         if (cdp_attach(&c->cdp, want, c->timeout, &c->sid)) { free(want); return -1; }
+    } else {
+        if (c->tab) { if (ctx_resolve_target(c, c->tab, &want)) return -1; }
+        else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
+        if (want && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
+            if (c->tab) { free(want); return -1; }
+            free(want); want = NULL; /* stale current tab: fall back */
+        }
+        if (!want) {
+            char *resp; jv arr, t; size_t pos = 0;
+            if (ctx_targets(c, &resp, &arr)) return -1;
+            while (json_next(arr, &pos, NULL, &t)) if (is_page(t)) { want = json_get_str(t, "targetId"); break; }
+            free(resp);
+            if (!want) {
+                jv res;
+                if (cdp_call(&c->cdp, NULL, "Target.createTarget", "{\"url\":\"about:blank\"}", c->timeout, &resp, &res)) return -1;
+                want = json_get_str(res, "targetId");
+                free(resp);
+                if (!want) return slim_seterr("could not create a tab");
+            }
+            if (cdp_attach(&c->cdp, want, c->timeout, &c->sid)) { free(want); return -1; }
+        }
     }
     c->tid = want;
-    if (!c->tab) ctx_set_target(c, want);
+    if (!c->tab && !c->context) ctx_set_target(c, want);
     if (apply_emulation(c)) return -1;
-    if (c->hold_pid && c->st.udd) {   /* tab hibernated by the governor: bring it back (see gov.c) */
+    /* A tab hibernated by the governor: bring it back synchronously, before the command reads
+     * the page (zero race, no "first command sees about:blank"). */
+    if (c->have_st && c->st.udd) {
         char p[4096], *h; size_t n;
         snprintf(p, sizeof p, "%s/.slimium-hibernated", c->st.udd);
         if (read_file(p, &h, &n, 1 << 20) == 0) {
             size_t tl = strlen(c->tid);
-            for (char *l = h; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
-                if (strncmp(l, c->tid, tl) || l[tl] != ' ') continue;
-                char q[64]; snprintf(q, sizeof q, "{\"entryId\":%lld}", atoll(l + tl + 1));
-                if (ctx_enable(c, "Page") == 0) {
-                    cdp_flush(&c->cdp, c->sid, "Page.loadEventFired");
-                    if (cdp_call(&c->cdp, c->sid, "Page.navigateToHistoryEntry", q, 5000, NULL, NULL) == 0)
-                        ctx_wait_load(c, "Page.loadEventFired", c->timeout < 10000 ? c->timeout : 10000);
+            sbuf keep = {0};
+            int restored = 0;
+            for (char *l = h; l && *l;) {
+                char *nl = strchr(l, '\n');
+                size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+                if (!restored && ll > tl && !strncmp(l, c->tid, tl) && l[tl] == ' ') {
+                    long long eid = -1; long sx = 0, sy = 0;
+                    sscanf(l + tl + 1, "%lld %ld %ld", &eid, &sx, &sy);
+                    if (eid >= 0 && ctx_enable(c, "Page") == 0) {
+                        char q[64]; snprintf(q, sizeof q, "{\"entryId\":%lld}", eid);
+                        cdp_flush(&c->cdp, c->sid, "Page.loadEventFired");
+                        if (cdp_call(&c->cdp, c->sid, "Page.navigateToHistoryEntry", q, 5000, NULL, NULL) == 0) {
+                            ctx_wait_load(c, "Page.loadEventFired", c->timeout < 10000 ? c->timeout : 10000);
+                            if (sx || sy) {
+                                char js[96]; jv tmp;
+                                snprintf(js, sizeof js, "window.scrollTo(%ld,%ld)", sx, sy);
+                                ctx_eval_in(c, c->sid, js, NULL, &tmp);
+                            }
+                        }
+                    }
+                    restored = 1;
+                } else if (ll > 0) {
+                    sb_add(&keep, l, ll);
+                    sb_putc(&keep, '\n');
                 }
-                break;
+                l = nl ? nl + 1 : NULL;
             }
+            if (restored) {
+                if (keep.n) write_file(p, keep.p, keep.n, 1); else unlink(p);
+            }
+            sb_free(&keep);
             free(h);
         }
     }

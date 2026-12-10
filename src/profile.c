@@ -22,30 +22,45 @@
     "--disable-default-apps", \
     "--disable-sync", \
     "--disable-breakpad", \
-    "--no-first-run"
+    "--mute-audio", \
+    "--no-first-run", \
+    "--no-unsandboxed-zygote", \
+    "--num-raster-threads=1", \
+    "--skia-resource-cache-limit-mb=16", \
+    "--skia-font-cache-limit-mb=2", \
+    "--gpu-program-cache-size-kb=512", \
+    "--gpu-disk-cache-size-kb=512", \
+    "--disk-cache-size=1048576", \
+    "--enable-aggressive-domstorage-flushing"
 
 /* Features nobody driving a browser over DevTools needs; the WebUI omnibox
- * popups are preloaded renderers in headless=new 156. */
+ * popups are preloaded renderers in headless=new 156+. Audio/PDF/prewarming
+ * disable unnecessary helper processes and cold caches. */
 #define SLIM_DISABLE \
     "IsolateOrigins,site-per-process,WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup," \
     "Translate,OptimizationHints,OptimizationGuideModelDownloading,OptimizationHintsFetching," \
     "OptimizationTargetPrediction,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication," \
     "CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,CalculateNativeWinOcclusion," \
-    "HeavyAdIntervention,LensOverlay,BackForwardCache,SpareRendererForSitePerProcess"
+    "HeavyAdIntervention,LensOverlay,BackForwardCache,SpareRendererForSitePerProcess," \
+    "AudioServiceOutOfProcess,PdfOopif,HttpDiskCachePrewarming,FontDataManagerPrewarming"
 
-/* Network service as a browser thread; PartitionAlloc packing/reclaim knobs
- * (no security cost). */
+/* Network service as a browser thread; PartitionAlloc packing/reclaim knobs;
+ * V8 bytecode/baseline code flushing; ParkableStrings compression; ANGLE/Viz
+ * GPU memory trimming (no security cost). */
 #define SLIM_ENABLE \
     "NetworkServiceInProcess2,PartitionAllocMemoryReclaimer,PartitionAllocUseDenserDistribution," \
     "PartitionAllocSortActiveSlotSpans,PartitionAllocStraightenLargerSlotSpanFreeLists," \
-    "PartitionAllocSortSmallerSlotSpanFreeLists,MemoryPurgeInBackground,MemoryPurgeOnFreeze"
+    "PartitionAllocSortSmallerSlotSpanFreeLists,PartitionAllocMemoryPressureMonitor," \
+    "MemoryPurgeInBackground,MemoryPurgeOnFreeze,MemorySaverModeRenderTuning," \
+    "V8FlushBytecode,V8FlushBaselineCode,V8FlushCodeBasedOnTime,V8FlushCodeBasedOnTabVisibility," \
+    "CompressParkableStrings,IndexedDBCompressValuesWithSnappy," \
+    "ANGLETrimMemory,AggressiveShaderCacheLimits,FlushGpuChannelOnLayerTreeViewRelease," \
+    "VizBufferQueueDiscardOnVisibilityChange"
 
-/* V8: 1 MB young generation per isolate (balanced and max). V8 lite mode (no
- * optimizing JIT, lazy feedback) only in max: ~-100 MB iso on workload A without
- * the governor, but no measurable gain through cu with the governor (docs/GOVERNOR.md)
- * and CPU-bound JS runs ~2.5-4x slower (bench/www/jsperf.html). */
-#define SLIM_JS "--js-flags=--max-semi-space-size=1"
-#define SLIM_JS_MAX "--js-flags=--max-semi-space-size=1 --lite-mode"
+/* V8: 1 MB young generation + aggressive memory reducer + lazy new-space shrinking.
+ * V8 lite mode & optimize-for-size in max: saves extra V8 heap at some CPU-bound JS cost. */
+#define SLIM_JS "--js-flags=--max-semi-space-size=1 --memory-reducer-for-small-heaps --memory-reducer-delay-ms=2000 --lazy-new-space-shrinking"
+#define SLIM_JS_MAX "--js-flags=--max-semi-space-size=1 --memory-reducer-for-small-heaps --memory-reducer-delay-ms=2000 --lazy-new-space-shrinking --optimize-for-size --lite-mode"
 
 static const char *const balanced[] = {
     SLIM_SWITCHES,
@@ -102,15 +117,18 @@ static const struct { const char *name; char sep; int opp; } lists[] = {
  * this merge, so the identity always wins there. */
 static const char *const profile_wins[] = {
     "renderer-process-limit", "process-per-site", "process-per-tab", "single-process", "no-zygote",
-    "in-process-gpu", "disable-gpu", "disable-gpu-compositing", "disable-software-rasterizer",
-    "disable-site-isolation-trials", "enable-low-end-device-mode", "num-raster-threads",
-    "force-device-scale-factor", "disk-cache-size", "aggressive-cache-discard", NULL};
+    "no-unsandboxed-zygote", "in-process-gpu", "disable-gpu", "disable-gpu-compositing",
+    "disable-software-rasterizer", "disable-site-isolation-trials", "enable-low-end-device-mode",
+    "num-raster-threads", "skia-resource-cache-limit-mb", "skia-font-cache-limit-mb",
+    "gpu-program-cache-size-kb", "gpu-disk-cache-size-kb",
+    "enable-aggressive-domstorage-flushing", "force-device-scale-factor", "disk-cache-size",
+    "aggressive-cache-discard", NULL};
 
 /* A profile switch also removes caller switches that contradict it. */
-static const struct { const char *flag, *drops[3]; } conflicts[] = {
-    {"disable-site-isolation-trials", {"site-per-process", "isolate-origins", NULL}},
-    {"process-per-site", {"process-per-tab", NULL, NULL}},
-    {"single-process", {"process-per-tab", "process-per-site", NULL}},
+static const struct { const char *flag, *drops[4]; } conflicts[] = {
+    {"disable-site-isolation-trials", {"site-per-process", "isolate-origins", NULL, NULL}},
+    {"process-per-site", {"process-per-tab", NULL, NULL, NULL}},
+    {"single-process", {"process-per-tab", "process-per-site", NULL, NULL}},
 };
 
 /* A profile switch is not added when the caller passed any of these: the caller
@@ -229,8 +247,25 @@ static int caller_dropped(const char *a, const char *const *f, size_t nf, int en
     return 0;
 }
 
+static int is_headless_shell_bin(const char *p) {
+    if (!p) return 0;
+    const char *sl = strrchr(p, '/');
+    const char *b = sl ? sl + 1 : p;
+    return strstr(b, "headless-shell") != NULL || strstr(b, "headless_shell") != NULL;
+}
+
+static int strip_bg_bloat(int level, const char *a) {
+    if (level == SLIM_PROFILE_OFF) return 0;
+    const char *keep = getenv("SLIM_KEEP_BG_FLAGS");
+    if (keep && !strcmp(keep, "1")) return 0;
+    /* Keeping occluded windows / background renderers in foreground priority prevents
+     * Chromium from purging GPU tile buffers and Blink caches on idle background tabs. */
+    return sw_is(a, "disable-renderer-backgrounding") || sw_is(a, "disable-backgrounding-occluded-windows");
+}
+
 char **slim_profile_merge_argv(int level, const char *chromium, int argc, char **argv) {
     size_t nf; const char *const *f = slim_profile_flags(level, &nf);
+    int is_hs = is_headless_shell_bin(chromium);
     /* One allocation: the pointer array, then an arena for the merged lists
      * (each merged value is at most every contributing string plus its name),
      * so free(result) releases everything. */
@@ -276,6 +311,8 @@ char **slim_profile_merge_argv(int level, const char *chromium, int argc, char *
     out[k++] = (char *)chromium;
     for (int i = 0; i < end; i++) {
         if (!is_switch(argv[i])) continue;
+        if (is_hs && sw_is(argv[i], "headless")) continue;
+        if (strip_bg_bloat(level, argv[i])) continue;
         int l = list_of(argv[i]);
         if (l >= 0) {
             if (!emitted[l]) { emitted[l] = 1; if (merged[l]) out[k++] = merged[l]; }

@@ -30,17 +30,20 @@ process model, with every operation available from the command line, built to be
 
 | workload | stock | slimium | ratio |
 | --- | ---: | ---: | ---: |
+| 12 tabs, headless shell, one governor pass (new default) | 733 | **141** | **0.19x** |
+| 15 tabs, headless shell, one governor pass | 894 (old slimium) | **181** | **0.20x** |
+| 1 tab, headless shell, one governor pass | 404 (full engine) | **66** | **0.16x** |
+| 12 tabs through cu-slim (lean engine), before the governor | 455 PSS | 317 PSS | 0.70x |
 | through cu, 13 tabs, steady median — vs plain Chromium (cu compat mode) | 709 | 225 | **0.32x** |
 | through cu, 13 tabs, steady median — vs cu's own fast-mode Chromium | 532 | 225 | **0.42x** |
-| through cu, steady time-weighted mean (vs cu fast) | 540 | 233 | 0.43x |
-| through cu, peak during an active pass (vs cu fast) | 590 | 368 | 0.62x |
 | standalone, workload A, steady median (`slimium start` vs stock ELF) | 828-836 | 410 | 0.49x |
-| 56 tabs, flags only (no governor) | 2191 / 73 procs | 1155-1285 / 10 procs | ~0.55x |
 
 Profile `balanced` (default). `max` adds V8 lite mode and PartitionAlloc hardening off (215 MB through cu, 0.40x).
-Numbers and method: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/GOVERNOR.md](docs/GOVERNOR.md), [docs/CU.md](docs/CU.md).
+Numbers and method: [docs/LEAN.md](docs/LEAN.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
+[docs/GOVERNOR.md](docs/GOVERNOR.md), [docs/CU.md](docs/CU.md).
 Trade-offs: the first action after a reclaim pays +30-110 ms once; private engine copies (reflinks on btrfs);
-a single renderer process (no site isolation) — use it for agent work, not as a hardened daily browser.
+a single renderer process (no site isolation), one raster thread and native form controls drawn with the shell's
+own theme — use it for agent work, not as a hardened daily browser.
 
 ## With cu
 

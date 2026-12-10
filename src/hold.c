@@ -1,6 +1,7 @@
 /* Emulation keeper (internal command '__hold') and its client helpers. */
 #include "hold.h"
 #include "b64.h"
+#include "qa.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -61,7 +62,10 @@ static int ua_params(const slim_state *s, const char *base, const char *ver, sbu
         const char *e = getenv("SLIM_KEEP_HEADLESS_UA");
         const char *h = base ? strstr(base, "HeadlessChrome/") : NULL;
         if (!h || (e && *e && strcmp(e, "0"))) return 0;
-        sb_add(&ua, base, (size_t)(h - base)); sb_puts(&ua, h + 8);
+        sb_add(&ua, base, (size_t)(h - base));
+        sb_printf(&ua, "Chrome/%d.0.0.0", major);
+        const char *sp = strchr(h + 15, ' ');
+        if (sp) sb_puts(&ua, sp);
         struct utsname u;
         int arm = uname(&u) == 0 && !strncmp(u.machine, "a", 1);
         plat = "Linux"; arch = arm ? "arm" : "x86"; bits = "64"; ff = "Desktop";
@@ -355,12 +359,14 @@ int dlg_log_count(const char *session, long *size) {
 }
 
 /* ---------------- the keeper ---------------- */
-typedef struct { char *sid, *tid; int net, dlg; char *dtype, *dmsg, *durl; } hpage;
+typedef struct { char *sid, *tid, *url; int net, dlg; char *dtype, *dmsg, *durl; } hpage;
+typedef struct { char *guid, *file, *url; } hdl;
 typedef struct {
     const char *session;
     slim_state st;
     cdp_t cdp;
     hpage *pg; int npg, cap;
+    hdl *dls; int ndls, dlcap;
     long *ids; int nids, idcap;
     int want_ack, ack_gen, acked;
     long long ack_dl;
@@ -554,15 +560,111 @@ static void on_request(hold_t *h) {
     if (h->req_done) h_write(h);
 }
 
+static int console_capture_on(void) {
+    const char *e = getenv("SLIM_CONSOLE");
+    return !(e && (!strcmp(e, "0") || !strcmp(e, "off")));
+}
+
+static void install_console(hold_t *h, hpage *pg) {
+    if (!console_capture_on()) return;
+    sbuf p = {0};
+    sb_puts(&p, "{\"source\":"); sb_jstrz(&p, SLIM_CONSOLE_JS); sb_putc(&p, '}');
+    h_send(h, pg->sid, "Page.addScriptToEvaluateOnNewDocument", p.p, 0);
+    sb_reset(&p);
+    sb_puts(&p, "{\"expression\":"); sb_jstrz(&p, SLIM_CONSOLE_JS); sb_puts(&p, ",\"silent\":true}");
+    h_send(h, pg->sid, "Runtime.evaluate", p.p, 0);
+    sb_free(&p);
+}
+
+static void apply_grants(hold_t *h) {
+    char p[PATH_MAX], *d = NULL; size_t n = 0; jv doc, item;
+    if (hpath(h->session, ".grants.json", p) || read_file(p, &d, &n, 1 << 20)) return;
+    if (json_parse(d, n, &doc) == 0 && doc.t == J_ARR) {
+        size_t pos = 0;
+        while (json_next(doc, &pos, NULL, &item)) {
+            char *origin = json_get_str(item, "origin");
+            jv perms;
+            if (origin && json_get(item, "permissions", &perms) && perms.t == J_ARR) {
+                sbuf q = {0};
+                sb_puts(&q, "{\"origin\":"); sb_jstrz(&q, origin);
+                sb_puts(&q, ",\"permissions\":"); sb_add(&q, perms.p, perms.n);
+                sb_putc(&q, '}');
+                h_send(h, NULL, "Browser.grantPermissions", q.p, 0);
+                sb_free(&q);
+            }
+            free(origin);
+        }
+    }
+    free(d);
+}
+
+static void apply_injects_page(hold_t *h, hpage *pg, const char *url) {
+    if (!url || !*url || !strcmp(url, "about:blank")) return;
+    char p[PATH_MAX], *d = NULL; size_t n = 0; jv doc, item;
+    if (hpath(h->session, ".injects.json", p) || read_file(p, &d, &n, 1 << 20)) return;
+    if (json_parse(d, n, &doc) == 0 && doc.t == J_ARR) {
+        size_t pos = 0;
+        while (json_next(doc, &pos, NULL, &item)) {
+            char *match = json_get_str(item, "match");
+            char *js = json_get_str(item, "js");
+            if (match && js && qa_glob_match(match, url)) {
+                sbuf q = {0};
+                sb_puts(&q, "{\"expression\":"); sb_jstrz(&q, js);
+                sb_puts(&q, ",\"awaitPromise\":true,\"silent\":true}");
+                h_send(h, pg->sid, "Runtime.evaluate", q.p, 0);
+                sb_free(&q);
+            }
+            free(match); free(js);
+        }
+    }
+    free(d);
+}
+
+static void apply_downloads(hold_t *h) {
+    char dir[PATH_MAX];
+    if (h->st.dldir && *h->st.dldir) snprintf(dir, sizeof dir, "%s", h->st.dldir);
+    else if (h->st.udd && *h->st.udd) snprintf(dir, sizeof dir, "%s/downloads", h->st.udd);
+    else return;
+    mkdir_p(dir, 0755);
+    sbuf q = {0};
+    sb_puts(&q, "{\"behavior\":\"allow\",\"downloadPath\":"); sb_jstrz(&q, dir);
+    sb_puts(&q, ",\"eventsEnabled\":true}");
+    h_send(h, NULL, "Browser.setDownloadBehavior", q.p, 0);
+    sb_free(&q);
+}
+
+static void dl_log(hold_t *h, const hdl *dl, long long bytes) {
+    char p[PATH_MAX], full[PATH_MAX];
+    if (hpath(h->session, ".downloads.jsonl", p)) return;
+    const char *dir = (h->st.dldir && *h->st.dldir) ? h->st.dldir : NULL;
+    if (dir) snprintf(full, sizeof full, "%s/%s", dir, dl->file ? dl->file : "");
+    else if (h->st.udd) snprintf(full, sizeof full, "%s/downloads/%s", h->st.udd, dl->file ? dl->file : "");
+    else snprintf(full, sizeof full, "%s", dl->file ? dl->file : "");
+    sbuf b = {0};
+    sb_printf(&b, "{\"time\":%lld,\"bytes\":%lld", (long long)time(NULL) * 1000, bytes);
+    cut(&b, ",\"file\":", dl->file, 256);
+    cut(&b, ",\"path\":", full, 512);
+    cut(&b, ",\"url\":", dl->url, 512);
+    sb_puts(&b, "}\n");
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) { ssize_t w = write(fd, b.p, b.n); (void)w; close(fd); }
+    sb_free(&b);
+}
+
 static void on_signal(hold_t *h) {
     slim_state s;
     if (state_load(h->session, &s)) { h_stop = 1; return; }
+    int dl_changed = (s.dldir != NULL) != (h->st.dldir != NULL) ||
+                     (s.dldir && h->st.dldir && strcmp(s.dldir, h->st.dldir));
     state_free(&h->st);
     h->st = s;
     char *sig = plan_sig(h);
     int same = h->sig && !strcmp(sig, h->sig);
     free(h->sig); h->sig = sig;
     if (!same) for (int i = 0; i < h->npg; i++) apply_page(h, &h->pg[i], 1, 0);
+    if (dl_changed) apply_downloads(h);
+    apply_grants(h);
+    for (int i = 0; i < h->npg; i++) apply_injects_page(h, &h->pg[i], h->pg[i].url);
     begin_ack(h);
     on_request(h);
 }
@@ -598,26 +700,60 @@ static void on_message(hold_t *h, char *msg, size_t len) {
     char *sid = json_get_str(doc, "sessionId");
     if (json_str_eq(v, "Target.attachedToTarget")) {
         char *ns = json_get_str(pr, "sessionId"), *tid = json_get_str(pr, "targetInfo.targetId");
+        char *turl = json_get_str(pr, "targetInfo.url");
         if (ns && tid && json_streq_path(pr, "targetInfo.type", "page")) {
             if (h->npg == h->cap) { h->cap = h->cap ? h->cap * 2 : 8; h->pg = xrealloc(h->pg, sizeof *h->pg * (size_t)h->cap); }
             hpage *g = &h->pg[h->npg++];
             memset(g, 0, sizeof *g);
-            g->sid = ns; g->tid = tid; ns = tid = NULL;
+            g->sid = ns; g->tid = tid; g->url = turl; ns = tid = turl = NULL;
             h_send(h, g->sid, "Page.enable", NULL, 1);
             apply_page(h, g, 0, 0);
+            install_console(h, g);
+            apply_injects_page(h, g, g->url);
             h_send(h, g->sid, "Runtime.runIfWaitingForDebugger", NULL, 0);
         } else if (ns) h_send(h, ns, "Runtime.runIfWaitingForDebugger", NULL, 0);
-        free(ns); free(tid);
+        free(ns); free(tid); free(turl);
     } else if (json_str_eq(v, "Target.detachedFromTarget")) {
         char *ds = json_get_str(pr, "sessionId");
         hpage *g = ds ? page_by(h, ds, NULL) : NULL;
         if (g) {
             int had = g->dlg;
-            page_dlg_clear(g); free(g->sid); free(g->tid);
+            page_dlg_clear(g); free(g->sid); free(g->tid); free(g->url);
             *g = h->pg[--h->npg];
             if (had) pending_write(h);
         }
         free(ds);
+    } else if (json_str_eq(v, "Page.frameNavigated") && sid) {
+        jv pid_v;
+        if (!json_get(pr, "frame.parentId", &pid_v)) {
+            hpage *g = page_by(h, sid, NULL);
+            char *nu = json_get_str(pr, "frame.url");
+            if (g && nu) {
+                free(g->url); g->url = nu;
+                apply_injects_page(h, g, g->url);
+            } else free(nu);
+        }
+    } else if (json_str_eq(v, "Browser.downloadWillBegin")) {
+        char *guid = json_get_str(pr, "guid"), *fn = json_get_str(pr, "suggestedFilename"), *u = json_get_str(pr, "url");
+        if (guid) {
+            if (h->ndls == h->dlcap) { h->dlcap = h->dlcap ? h->dlcap * 2 : 8; h->dls = xrealloc(h->dls, sizeof *h->dls * (size_t)h->dlcap); }
+            hdl *dl = &h->dls[h->ndls++];
+            dl->guid = guid; dl->file = fn; dl->url = u; guid = fn = u = NULL;
+        }
+        free(guid); free(fn); free(u);
+    } else if (json_str_eq(v, "Browser.downloadProgress")) {
+        char *guid = json_get_str(pr, "guid"), *state = json_get_str(pr, "state");
+        if (guid && state && (!strcmp(state, "completed") || !strcmp(state, "canceled"))) {
+            for (int i = 0; i < h->ndls; i++) {
+                if (strcmp(h->dls[i].guid, guid)) continue;
+                if (!strcmp(state, "completed"))
+                    dl_log(h, &h->dls[i], (long long)json_get_num(pr, "receivedBytes", 0));
+                free(h->dls[i].guid); free(h->dls[i].file); free(h->dls[i].url);
+                h->dls[i] = h->dls[--h->ndls];
+                break;
+            }
+        }
+        free(guid); free(state);
     } else if (json_str_eq(v, "Page.javascriptDialogOpening") && sid) {
         on_dialog(h, sid, pr);
     } else if (json_str_eq(v, "Page.javascriptDialogClosed") && sid) {
@@ -646,6 +782,8 @@ static int hold_connect(hold_t *h) {
     }
     h->sig = plan_sig(h);
     begin_ack(h);
+    apply_grants(h);
+    apply_downloads(h);
     return cdp_call(&h->cdp, NULL, "Target.setAutoAttach",
                     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":[{\"type\":\"page\",\"exclude\":false}]}",
                     5000, NULL, NULL);

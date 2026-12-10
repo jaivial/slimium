@@ -135,18 +135,24 @@ try:
 
     tools = client.request("tools/list", {})["result"]["tools"]
     names = {t["name"] for t in tools}
-    expected = {"browser_status", "browser_start", "browser_stop", "tabs", "open", "close",
-                "switch", "navigate", "snapshot", "click", "fill", "type", "press", "wait",
-                "eval", "text", "html", "screenshot", "viewport", "record", "profile",
-                "slim_cli", "slim_batch", "slim_cdp"}
-    check(names == expected, "tools/list complete surface")
+    original_24 = {"browser_status", "browser_start", "browser_stop", "tabs", "open", "close",
+                   "switch", "navigate", "snapshot", "click", "fill", "type", "press", "wait",
+                   "eval", "text", "html", "screenshot", "viewport", "record", "profile",
+                   "slim_cli", "slim_batch", "slim_cdp"}
+    unified_cu = {"status", "close_tab", "act", "inspect", "mark", "marks", "console", "net",
+                  "upload", "dialog", "downloads", "inject", "grant", "handoff", "close_context",
+                  "session_save", "session_load", "diagnostics", "targets", "suspend", "wake",
+                  "seo_audit", "login_url"}
+    check(original_24.issubset(names), "tools/list preserves all 24 original slimium tools")
+    check(unified_cu.issubset(names), "tools/list includes all unified cu tools")
+    check(names == (original_24 | unified_cu), "tools/list exact complete surface")
     for tool in tools:
         schema = tool["inputSchema"]
         if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
             raise AssertionError(f"bad schema {tool['name']}")
     check(True, "all schemas closed objects")
-    eval_tool = next(t for t in tools if t["name"] == "eval")
-    check(eval_tool["inputSchema"]["required"] == ["expression"], "required schema fields")
+    nav_tool = next(t for t in tools if t["name"] == "navigate")
+    check(nav_tool["inputSchema"]["required"] == ["url"], "required schema fields")
 
     init2 = client.request("initialize", {"protocolVersion": "2025-03-26"})
     check(init2["result"]["protocolVersion"] == "2025-03-26", "initialize 2025-03-26")
@@ -161,7 +167,7 @@ try:
     check(client.read()["error"]["code"] == -32600, "JSON-RPC batch rejected")
     client.p.stdin.write(b'{"method":"ping"}\n'); client.p.stdin.flush()
     check(client.read()["error"]["code"] == -32600, "invalid id-less request still receives error")
-    bad = client.request("tools/call", {"name": "eval", "arguments": None})
+    bad = client.request("tools/call", {"name": "navigate", "arguments": None})
     check(bad["error"]["code"] == -32602, "null arguments do not bypass required fields")
     bad = client.request("ping", ident=4.5)
     check(bad["result"] == {}, "numeric JSON-RPC id preserved")

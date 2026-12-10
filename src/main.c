@@ -21,7 +21,8 @@ static const cmd_def CMDS[] = {
     {"open", cmd_open, 0, "[URL] [--context ID] [--wait load|dom|none] [--background]  new tab, becomes current"},
     {"close", cmd_close, 0, "[ID]  close a tab (default current)"},
     {"switch", cmd_switch, 0, "ID  make tab current (id prefix ok)"},
-    {"nav", cmd_nav, 0, "URL [--wait load|dom|none]  navigate current tab"},
+    {"nav", cmd_nav, 0, "URL [--wait load|dom|none] [--snapshot]  navigate current tab"},
+    {"navigate", cmd_nav, 0, "alias for nav"},
     {"back", cmd_back, 0, "history back"},
     {"forward", cmd_forward, 0, "history forward"},
     {"reload", cmd_reload, 0, "[--hard] reload"},
@@ -30,7 +31,8 @@ static const cmd_def CMDS[] = {
     {"eval", cmd_eval, 0, "JS|-  evaluate (awaits promises), print value"},
     {"text", cmd_text, 0, "[SELECTOR]  innerText of body/element"},
     {"html", cmd_html, 0, "[SELECTOR]  outerHTML of document/element"},
-    {"shot", cmd_shot, 0, "FILE [--full] [--selector S] [--format png|jpeg|webp] [--quality N]  screenshot"},
+    {"shot", cmd_shot, 0, "FILE [--full] [--selector S|--ref R] [--marks] [--annotate S] [--format F] [--quality N]  screenshot"},
+    {"screenshot", cmd_shot, 0, "alias for shot"},
     {"pdf", cmd_pdf, 0, "FILE [--landscape] [--background]  print to PDF (headless)"},
     {"click", cmd_click, 0, "SELECTOR  real mouse click at element center"},
     {"dblclick", cmd_dblclick, 0, "SELECTOR  double click"},
@@ -62,7 +64,8 @@ static const cmd_def CMDS[] = {
     {"freeze", cmd_freeze, 0, "[ID]  freeze a tab"},
     {"thaw", cmd_thaw, 0, "[ID]  unfreeze a tab"},
     {"context-new", cmd_context_new, 0, "[--url URL]  new isolated browser context"},
-    {"context-close", cmd_context_close, 0, "ID  dispose browser context"},
+    {"context-close", cmd_context_close, 0, "ID|NAME  dispose browser context"},
+    {"close-context", cmd_context_close, 0, "alias for context-close"},
     {"contexts", cmd_contexts, 0, "list browser contexts"},
     {"cdp", cmd_cdp, 0, "METHOD [PARAMS_JSON] [--target browser|page]  raw DevTools call"},
     {"batch", cmd_batch, CF_NOBATCH, "run commands from stdin (one per line) over one connection"},
@@ -137,6 +140,14 @@ static int parse_globals(ctx_t *c, int *argc, char **argv, int allow_conn) {
             continue;
         }
         if (!strcmp(a, "--json")) { c->json = 1; continue; }
+        if (!strcmp(a, "--new-tab")) { c->new_tab = 1; continue; }
+        /* Global --context NAME before the command name (after command name it belongs to the subcommand). */
+        if (o == 0 && (!strcmp(a, "--context") || !strncmp(a, "--context=", 10))) {
+            const char *cv = a[9] == '=' ? a + 10 : (i + 1 < *argc ? argv[++i] : NULL);
+            if (!cv || !*cv) return usage_err(c, "option --context needs a value");
+            c->context = cv;
+            continue;
+        }
         argv[o++] = a;
     }
     for (; i < *argc; i++) argv[o++] = argv[i];

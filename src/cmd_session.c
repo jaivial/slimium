@@ -49,8 +49,87 @@ static char *direct_engine(char *path) {
     return xstrdup(rp);
 }
 
+/* Discover a lightweight chrome-headless-shell / headless_shell binary for headless
+ * agent workloads (saves ~55-60% RAM on 1 tab and ~80%+ with hibernation vs full Chrome).
+ * Returns malloc'd path or NULL if none installed. */
+char *slim_find_headless_engine(void);
+char *slim_find_headless_engine(void) {
+    const char *env = getenv("SLIM_HEADLESS_CHROMIUM");
+    if (env && *env) {
+        char *p = find_in_path(env);
+        if (p && !same_file(p, "/proc/self/exe")) return p;
+        free(p);
+        return NULL;
+    }
+    static const char *const names[] = {"chrome-headless-shell", "headless_shell", NULL};
+    for (int i = 0; names[i]; i++) {
+        char *p = find_in_path(names[i]);
+        if (p && !same_file(p, "/proc/self/exe")) return p;
+        free(p);
+    }
+    static const char *const sys_paths[] = {
+        "/usr/lib64/chromium-browser/headless_shell",
+        "/usr/lib/chromium-browser/headless_shell",
+        "/usr/lib/chromium/headless_shell",
+        NULL
+    };
+    for (int i = 0; sys_paths[i]; i++)
+        if (access(sys_paths[i], X_OK) == 0) return xstrdup(sys_paths[i]);
+    /* Check Playwright cache for the newest installed chrome-headless-shell. */
+    const char *home = getenv("HOME");
+    if (home && *home == '/') {
+        char cdir[PATH_MAX];
+        if (snprintf(cdir, sizeof cdir, "%s/.cache/ms-playwright", home) < (int)sizeof cdir) {
+            DIR *d = opendir(cdir);
+            if (d) {
+                struct dirent *de;
+                long best_rev = -1;
+                char best[PATH_MAX] = "";
+                while ((de = readdir(d))) {
+                    if (strncmp(de->d_name, "chromium_headless_shell-", 24)) continue;
+                    long rev = strtol(de->d_name + 24, NULL, 10);
+                    char cand[PATH_MAX];
+                    if (snprintf(cand, sizeof cand, "%s/%s/chrome-headless-shell-linux64/chrome-headless-shell", cdir, de->d_name) < (int)sizeof cand &&
+                        access(cand, X_OK) == 0 && rev > best_rev) {
+                        best_rev = rev;
+                        snprintf(best, sizeof best, "%s", cand);
+                    }
+                }
+                closedir(d);
+                if (best[0]) return xstrdup(best);
+            }
+        }
+    }
+    return NULL;
+}
+
+static int want_headless_shell(int headless, int has_user, const char *explicit_eng) {
+    if (!headless || has_user) return 0;
+    if (explicit_eng && *explicit_eng) {
+        if (!strcmp(explicit_eng, "headless")) return 1;
+        return 0;
+    }
+    if (getenv("SLIM_CHROMIUM") && *getenv("SLIM_CHROMIUM")) return 0;
+    const char *mode = getenv("SLIM_ENGINE_MODE");
+    if (mode && !strcmp(mode, "full")) return 0;
+    return 1;
+}
+
+static void tune_child_malloc(void) {
+    /* On multi-core hosts glibc spawns up to 8*NCPU malloc arenas, inflating non-PA
+     * heaps (SwiftShader, Skia, Fontconfig, NSS, SQLite). Cap to 2 arenas. */
+    if (!getenv("MALLOC_ARENA_MAX")) setenv("MALLOC_ARENA_MAX", "2", 0);
+}
+
 char *slim_find_engine(const char *explicit_path, int direct);
 char *slim_find_engine(const char *explicit_path, int direct) {
+    if (explicit_path && !strcmp(explicit_path, "headless")) {
+        char *h = slim_find_headless_engine();
+        if (h) return h;
+        slim_seterr("no chrome-headless-shell found");
+        return NULL;
+    }
+    if (explicit_path && !strcmp(explicit_path, "full")) explicit_path = NULL;
     static const char *const names[] = {"chromium-browser", "chromium", "google-chrome-stable", "google-chrome", NULL};
     const char *env = explicit_path && *explicit_path ? explicit_path : getenv("SLIM_CHROMIUM");
     char *p = NULL;
@@ -103,10 +182,16 @@ static int caller_store(char **argv, int argc, int *i, const char *prog, const c
 }
 
 int wrapper_main(int argc, char **argv) {
-    int ver = 0;
-    for (int i = 1; i < argc; i++)
+    int ver = 0, headless = 0;
+    for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-version") || !strcmp(argv[i], "--product-version")) ver = 1;
-    char *engine = slim_find_engine(NULL, !ver);
+        if (!strcmp(argv[i], "--headless") || !strncmp(argv[i], "--headless=", 11)) headless = 1;
+    }
+    const char *user = getenv("SLIM_USER_PROFILE");
+    int has_user = user && *user;
+    char *engine = NULL;
+    if (!ver && want_headless_shell(headless, has_user, NULL)) engine = slim_find_headless_engine();
+    if (!engine) engine = slim_find_engine(NULL, !ver);
     if (!engine) { fprintf(stderr, "slimium-chrome: %s\n", slim_errmsg()); return 127; }
     const char *gv = getenv("SLIM_GOV");
     int gov = !ver && !(gv && !strcmp(gv, "0"));
@@ -114,8 +199,7 @@ int wrapper_main(int argc, char **argv) {
     int wargc = argc;
     char **wargv = argv;
     char user_dir[PATH_MAX], user_arg[PATH_MAX + 20], store[32], store_arg[64];
-    const char *user = getenv("SLIM_USER_PROFILE");
-    if (!ver && user && *user) {
+    if (!ver && has_user) {
         if (userprof_data_dir(user, user_dir, sizeof user_dir) || userprof_check_idle(user) ||
             userprof_launch_store(user, store, sizeof store)) {
             fprintf(stderr, "slimium-chrome: %s\n", slim_errmsg()); return 127;
@@ -153,6 +237,7 @@ int wrapper_main(int argc, char **argv) {
         if (!av) { fprintf(stderr, "slimium-chrome: out of memory\n"); return 127; }
     }
     log_argv(av);
+    if (!ver) tune_child_malloc();
     if (gov) {
         /* own the page cache, fork the detached governor, then exec in a scope keeping this pid */
         const char *udd = NULL;
@@ -317,7 +402,9 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         if (!port) return slim_seterr("no free port in %d-%d", PORT_MIN, PORT_MAX);
     }
 
-    char *engine = slim_find_engine(eng, 1);
+    char *engine = NULL;
+    if (want_headless_shell(!headful, user != NULL, eng)) engine = slim_find_headless_engine();
+    if (!engine) engine = slim_find_engine(eng, 1);
     if (!engine) return -1;
     if (gov_on) { char *pe = slim_engine_private(engine); if (pe) { free(engine); engine = pe; slim_engine_libs(engine); } }
 
@@ -394,6 +481,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (pid < 0) { free(av); free(args); free(engine); return slim_seterr("fork: %s", strerror(errno)); }
     if (pid == 0) {
         setsid();
+        tune_child_malloc();
         int nul = open("/dev/null", O_RDWR);
         int lf = open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (nul >= 0) dup2(nul, 0);

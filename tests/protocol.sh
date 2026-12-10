@@ -99,7 +99,7 @@ ok events-json-faithful '[ $? = 0 ]' 'event JSON differs from live schema'
 t methods-domain 0 '^Browser\.getVersion' protocol methods Browser
 t events-domain 0 '^Runtime\.consoleAPICalled' protocol events Runtime
 t domains-text 0 $'^Browser\tmethods=' protocol domains
-t version 0 $'^Browser\tChrome/156\.' protocol version
+t version 0 $'^Browser\t(Headless)?Chrome/[0-9]+\\.' protocol version
 t version-json 0 '"Protocol-Version":"1\.3"' --json protocol version
 t show 0 'expression \(required, string\)' protocol show Runtime.evaluate
 t show-flags 0 '\[experimental\]' protocol show Browser.grantPermissions
@@ -128,7 +128,7 @@ t methods-unknown 1 '' protocol methods Nope
 errcheck methods-unknown 'unknown DevTools domain'
 
 # Generic invocation: browser/page, inline/file/stdin, explicit target and session.
-t cdp-browser 0 '"product":"(Headless)?Chrome/156\.' cdp Browser.getVersion
+t cdp-browser 0 '"product":"(Headless)?Chrome/[0-9]+\.' cdp Browser.getVersion
 t cdp-inline 0 '"value":42' cdp Runtime.evaluate '{"expression":"6*7","returnByValue":true}'
 printf '%s' '{"expression":"40+2","returnByValue":true}' >"$OUT/params.json"
 t cdp-file 0 '"value":42' cdp Runtime.evaluate "@$OUT/params.json"

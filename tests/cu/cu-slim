@@ -6,7 +6,8 @@
 # Overrides (all optional): CU_SLIM_HOME (daemon dir), CU_SLIM_PORT (HTTP),
 # CU_SLIM_CDP_PORT (DevTools), CU_SLIM_BROWSER (browser executable),
 # CU_SLIM_MODE (fast|compat), SLIM_PROFILE (off|balanced|max),
-# CU_FAST_CAPTURE (0|1, default 0: keep Chromium's frame-rate limit).
+# SLIM_ENGINE_MODE (full|headless), CU_FAST_CAPTURE (0|1, default 0: keep
+# Chromium's frame-rate limit).
 home=${CU_SLIM_HOME:-$HOME/.local/share/cu-slim}
 if [ -n "${CU_SLIM_BROWSER:-}" ]; then
   browser=$CU_SLIM_BROWSER
@@ -33,4 +34,7 @@ export CU_HEADLESS=1
 # unlimited rate (a capture is then ~30 ms faster).
 export CU_FAST_CAPTURE="${CU_FAST_CAPTURE:-0}"
 export SLIM_PROFILE="${SLIM_PROFILE:-balanced}"
+# cu's own flags get the same process model and caches when the browser is not
+# slimium (a stock Chromium, or `CU_SLIM_BROWSER=/usr/lib64/...`).
+export CU_LEAN="${CU_LEAN:-1}"
 exec "$HOME/.local/bin/cu-slim-bin" "$@"
