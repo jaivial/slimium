@@ -1209,11 +1209,136 @@ static const char SEO_JS[] =
 "words:words,headings:hs,h1_count:hs.h1.length,images:imgs.length,images_missing_alt:noalt,"
 "links_internal:il,links_external:el,json_ld:ld,keywords:kc}})";
 
+/* robots.txt of the current page's origin (or URL's), fetched by the page itself. */
+static int seo_robots(ctx_t *c, const char *url) {
+    if (url) {
+        char *nav_av[3] = {"nav", (char *)url, NULL};
+        if (cli_invoke(c, 2, nav_av)) return -1;
+        sb_reset(&c->oj); sb_reset(&c->ot);
+    }
+    const char *js =
+        "fetch(location.origin+'/robots.txt',{credentials:'omit'}).then(async r=>{var t=r.ok?await r.text():'';"
+        "var lines=t.split(/\\r?\\n/),groups=[],cur=null,sitemaps=[];"
+        "lines.forEach(function(l){l=l.replace(/#.*/,'').trim();if(!l)return;var i=l.indexOf(':');if(i<0)return;"
+        "var k=l.slice(0,i).trim().toLowerCase(),v=l.slice(i+1).trim();"
+        "if(k==='user-agent'){if(!cur||cur.rules.length){cur={agents:[],rules:[]};groups.push(cur)}cur.agents.push(v)}"
+        "else if(k==='sitemap')sitemaps.push(v);"
+        "else if((k==='allow'||k==='disallow')&&cur)cur.rules.push({type:k,path:v})});"
+        "var star=groups.find(function(g){return g.agents.indexOf('*')>=0});"
+        "function allowed(path){if(!star)return true;var best=null;star.rules.forEach(function(r){if(r.path&&path.indexOf(r.path)===0&&(!best||r.path.length>best.path.length))best=r});return !best||best.type==='allow'}"
+        "return {url:location.origin+'/robots.txt',status:r.status,found:r.ok,groups:groups,sitemaps:sitemaps,"
+        "current_path_allowed:allowed(location.pathname),bytes:t.length}})";
+    char *resp; jv obj, val;
+    if (ctx_eval(c, js, &resp, &obj) || !json_get(obj, "value", &val)) { free(resp); return slim_seterr("robots: fetch failed"); }
+    out_raw(c, "robots", val.p, val.n);
+    char *u = json_get_str(val, "url");
+    jv f, a, sm, g;
+    int found = json_get(val, "found", &f) && json_bool(f), allow = json_get(val, "current_path_allowed", &a) && json_bool(a);
+    out_t(c, "%s: %s, %zu groups, %zu sitemaps, this path %s", u ? u : "robots.txt", found ? "found" : "missing",
+          json_get(val, "groups", &g) ? json_len(g) : 0, json_get(val, "sitemaps", &sm) ? json_len(sm) : 0,
+          allow ? "allowed" : "DISALLOWED for *");
+    free(u); free(resp);
+    return 0;
+}
+
+/* Breadth-first same-origin crawl in a tab of its own (closed afterwards), one audit per page,
+ * honouring robots.txt Disallow for '*' and a polite delay. */
+static int seo_crawl(ctx_t *c, const char *start, int max_pages, int delay_ms, const char *kws) {
+    if (ctx_browser(c)) return -1;
+    char *resp; jv res;
+    if (cdp_call(&c->cdp, NULL, "Target.createTarget", "{\"url\":\"about:blank\",\"background\":true}", c->timeout, &resp, &res)) return -1;
+    char *tid = json_get_str(res, "targetId"); free(resp);
+    if (!tid) return slim_seterr("crawl: could not open a tab");
+    const char *saved_tab = c->tab;
+    ctx_reset_page(c);
+    c->tab = tid;
+    char **queue = xmalloc(sizeof *queue * 2048); int qn = 0, qi = 0;
+    queue[qn++] = xstrdup(start);
+    sbuf pages = {0}; sb_putc(&pages, '[');
+    int done = 0, issues_title = 0, issues_desc = 0, issues_h1 = 0, issues_alt = 0, errors = 0;
+    char *disallow = NULL;   /* JSON array of Disallow paths for '*' */
+    while (qi < qn && done < max_pages) {
+        char *url = queue[qi++];
+        char *nav_av[3] = {"nav", url, NULL};
+        if (cli_invoke(c, 2, nav_av)) { errors++; continue; }
+        sb_reset(&c->oj); sb_reset(&c->ot);
+        if (!disallow) {
+            char *r2; jv o2, v2;
+            const char *rj = "fetch(location.origin+'/robots.txt').then(r=>r.ok?r.text():'').then(t=>{var on=false,d=[];"
+                "t.split(/\\r?\\n/).forEach(function(l){l=l.replace(/#.*/,'').trim();var i=l.indexOf(':');if(i<0)return;"
+                "var k=l.slice(0,i).trim().toLowerCase(),v=l.slice(i+1).trim();if(k==='user-agent')on=(v==='*');"
+                "else if(on&&k==='disallow'&&v)d.push(v)});return JSON.stringify(d)})";
+            disallow = (ctx_eval(c, rj, &r2, &o2) == 0 && json_get(o2, "value", &v2)) ? json_str(v2) : xstrdup("[]");
+            if (r2) free(r2);
+        }
+        sbuf js = {0};
+        sb_puts(&js, "(function(){var a=("); sb_puts(&js, SEO_JS); sb_puts(&js, ")(");
+        sb_jstrz(&js, kws ? kws : "");
+        sb_puts(&js, ");var dis="); sb_puts(&js, disallow);
+        sb_puts(&js, ";var seen={},links=[];document.querySelectorAll('a[href]').forEach(function(e){try{var u=new URL(e.href,location.href);"
+                     "u.hash='';if(u.origin!==location.origin)return;if(dis.some(function(p){return u.pathname.indexOf(p)===0}))return;"
+                     "var s=u.href;if(!seen[s]){seen[s]=1;links.push(s)}}catch(x){}});a.links=links.slice(0,200);return a})()");
+        char *r; jv o, v, l;
+        if (ctx_eval(c, js.p, &r, &o) || !json_get(o, "value", &v)) { sb_free(&js); free(r); errors++; continue; }
+        sb_free(&js);
+        done++;
+        if (json_get_num(v, "title_len", 0) < 10 || json_get_num(v, "title_len", 0) > 65) issues_title++;
+        if (json_get_num(v, "desc_len", 0) < 50 || json_get_num(v, "desc_len", 0) > 160) issues_desc++;
+        if (json_get_num(v, "h1_count", 0) != 1) issues_h1++;
+        if (json_get_num(v, "images_missing_alt", 0) > 0) issues_alt++;
+        if (done > 1) sb_putc(&pages, ',');
+        sb_puts(&pages, "{\"url\":"); { char *pu = json_get_str(v, "url"); sb_jstrz(&pages, pu); free(pu); }
+        sb_printf(&pages, ",\"title_len\":%.0f,\"desc_len\":%.0f,\"h1\":%.0f,\"words\":%.0f,\"missing_alt\":%.0f,\"links\":%zu}",
+                  json_get_num(v, "title_len", 0), json_get_num(v, "desc_len", 0), json_get_num(v, "h1_count", 0),
+                  json_get_num(v, "words", 0), json_get_num(v, "images_missing_alt", 0),
+                  json_get(v, "links", &l) ? json_len(l) : 0);
+        size_t pos = 0; jv lk;
+        if (json_get(v, "links", &l))
+            while (json_next(l, &pos, NULL, &lk) && qn < 2048) {
+                char *s2 = json_str(lk); int dup = 0;
+                for (int i = 0; i < qn && !dup; i++) dup = !strcmp(queue[i], s2);
+                if (dup) free(s2); else queue[qn++] = s2;
+            }
+        free(r);
+        if (delay_ms > 0 && qi < qn && done < max_pages) sleep_ms(delay_ms);
+    }
+    sb_putc(&pages, ']');
+    /* close our tab and restore the caller's */
+    ctx_reset_page(c);
+    { char q[128]; snprintf(q, sizeof q, "{\"targetId\":\"%s\"}", tid); cdp_call(&c->cdp, NULL, "Target.closeTarget", q, 5000, NULL, NULL); }
+    c->tab = saved_tab;
+    for (int i = 0; i < qn; i++) free(queue[i]);
+    free(queue); free(tid); free(disallow);
+    out_i(c, "pages", done); out_i(c, "errors", errors); out_i(c, "discovered", qn);
+    sb_printf(&c->oj, ",\"issues\":{\"title_length\":%d,\"description_length\":%d,\"h1_not_one\":%d,\"images_missing_alt\":%d}",
+              issues_title, issues_desc, issues_h1, issues_alt);
+    out_raw(c, "results", pages.p, pages.n);
+    out_t(c, "crawled %d pages (%d discovered, %d errors; robots.txt Disallow for * honoured)\n"
+             "issues: title length %d, description length %d, h1 != 1: %d, images without alt: %d",
+          done, qn, errors, issues_title, issues_desc, issues_h1, issues_alt);
+    sb_free(&pages);
+    return 0;
+}
+
 static int cmd_seo(ctx_t *c, int argc, char **argv) {
     const char *kws = opt_val(c, &argc, argv, "--keywords");
+    const char *maxs = opt_val(c, &argc, argv, "--max-pages");
+    const char *dels = opt_val(c, &argc, argv, "--delay-ms");
     int md = opt_flag(&argc, argv, "--md");
-    if (opt_done(c, &argc, argv) || argc < 1 || strcmp(argv[0], "audit"))
-        return usage_err(c, "seo audit [URL] [--keywords a,b] [--md]");
+    if (opt_done(c, &argc, argv)) return -1;
+    if (argc >= 1 && !strcmp(argv[0], "robots")) {
+        if (argc > 2) return usage_err(c, "seo robots [URL]");
+        return seo_robots(c, argc == 2 ? argv[1] : NULL);
+    }
+    if (argc >= 1 && !strcmp(argv[0], "crawl")) {
+        if (argc != 2) return usage_err(c, "seo crawl URL [--max-pages N] [--delay-ms MS] [--keywords a,b]");
+        long mp = 20, dl = 500;
+        if (maxs && (parse_int(maxs, &mp) || mp < 1 || mp > 500)) return usage_err(c, "--max-pages must be 1..500");
+        if (dels && (parse_int(dels, &dl) || dl < 0 || dl > 60000)) return usage_err(c, "bad --delay-ms");
+        return seo_crawl(c, argv[1], (int)mp, (int)dl, kws);
+    }
+    if (argc < 1 || strcmp(argv[0], "audit"))
+        return usage_err(c, "seo audit [URL] [--keywords a,b] [--md] | seo robots [URL] | seo crawl URL [--max-pages N] [--delay-ms MS]");
     if (argc == 2) {
         char *nav_av[3] = {"nav", argv[1], NULL};
         if (cli_invoke(c, 2, nav_av)) return -1;
@@ -1262,7 +1387,7 @@ static const cmd_def QA_COMMANDS[] = {
     {"handoff", cmd_handoff, 0, "[wait [--timeout-s S] | release]  human-verification challenge handoff"},
     {"challenge", cmd_handoff, 0, "alias for handoff"},
     {"session", cmd_session, 0, "save|load|list|rm NAME [--context C]  save/restore cookies & storage"},
-    {"seo", cmd_seo, 0, "audit [URL] [--keywords a,b] [--md]  in-browser SEO audit"},
+    {"seo", cmd_seo, 0, "audit [URL] [--keywords a,b] [--md] | robots [URL] | crawl URL [--max-pages N] [--delay-ms MS]  in-browser SEO"},
     {"login", cmd_login, 0, "manual sign-in / credential guidance"},
 };
 

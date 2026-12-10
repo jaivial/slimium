@@ -10,6 +10,7 @@ extern const cmd_def *slim_protocol_commands(size_t *) __attribute__((weak));
 extern const cmd_def *slim_mcp_commands(size_t *) __attribute__((weak));
 extern const cmd_def *slim_hold_commands(size_t *) __attribute__((weak));
 extern const cmd_def *slim_qa_commands(size_t *) __attribute__((weak));
+extern const cmd_def *slim_otp_commands(size_t *) __attribute__((weak));
 
 static const module_fn modules[] = {
     slim_user_profile_commands,
@@ -19,6 +20,7 @@ static const module_fn modules[] = {
     slim_mcp_commands,
     slim_hold_commands,
     slim_qa_commands,
+    slim_otp_commands,
 };
 
 const cmd_def *slim_find_module(const char *name) {

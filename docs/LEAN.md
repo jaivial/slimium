@@ -134,3 +134,30 @@ is never moved by an agent. `tabs` marks the agent's tab with `"yours":true`. Me
 agents in parallel (nav, fill, click, read) on one browser: **8/8 in ~110 ms**; the same flow
 through cu-slim passes 1/6. Inside one shell script, give each worker a name
 (`SLIM_AGENT=w$i`): `auto` would see the script itself as the single agent.
+
+## 7. 2FA codes and site-wide SEO, without cu
+
+```sh
+slimium otp add github 'otpauth://totp/GitHub:me@x?secret=...&issuer=GitHub'   # or: otp add NAME BASE32SEED
+slimium otp code github          # 6-digit TOTP; also matches by issuer ("otp code GitHub")
+slimium otp list                 # names, issuers, accounts -- never the seed
+slimium otp rm github
+slimium otp selftest             # RFC 6238 appendix B vectors (6/6)
+```
+
+Seeds live in `~/.local/share/slimium/otp.json` (`SLIM_OTP_STORE` to move it), mode 0600 in a
+0700 dir; a store readable by others is refused. No output ever carries a seed. SHA-1 TOTP
+(what every authenticator app uses); own SHA-1/HMAC, checked against an independent
+implementation. MCP: `otp_code` (by name only; seeds are added on the CLI).
+
+```sh
+slimium seo robots [URL]                                  # robots.txt groups, sitemaps, is this path allowed
+slimium seo crawl URL [--max-pages 20] [--delay-ms 500]   # same-origin BFS, honours Disallow for *, one audit per page
+```
+
+The crawl runs in a background tab of its own, closed afterwards, so the session's tab is not
+touched. MCP: `seo_audit` with `mode: audit|robots|crawl`.
+
+What stays in cu: the encrypted credential vault and its login web form, OTP requests sent to a
+person by link and QR capture of a setup code, location-aware SERPs (`cu serp --geo`), the
+headful-on-Xvfb launch that avoids Cloudflare's headless challenge, and the live viewer.

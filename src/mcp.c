@@ -29,7 +29,7 @@ typedef enum {
     T_SHOT, T_VIEWPORT, T_CLI, T_BATCH, T_CDP,
     T_ACT, T_INSPECT, T_MARK, T_MARKS, T_CONSOLE, T_NET, T_UPLOAD, T_DIALOG,
     T_DOWNLOADS, T_INJECT, T_GRANT, T_HANDOFF, T_CLOSE_CTX, T_SESSION_SAVE,
-    T_SESSION_LOAD, T_DIAGNOSTICS, T_TARGETS, T_SUSPEND, T_WAKE, T_SEO, T_LOGIN_URL
+    T_SESSION_LOAD, T_DIAGNOSTICS, T_TARGETS, T_SUSPEND, T_WAKE, T_SEO, T_LOGIN_URL, T_OTP
 } tool_kind;
 typedef struct {
     const char *name, *description, *command;
@@ -165,7 +165,13 @@ static const prop_def P_SUSPEND[] = {
     P("keep","{\"type\":\"integer\",\"minimum\":1,\"maximum\":100}",0),
 };
 static const prop_def P_WAKE[] = { P("id",S_STR,1) };
-static const prop_def P_SEO[] = { P("url",S_STR,0), P("keywords",S_STR,0), P("md",S_BOOL,0), P("tab",S_STR,0) };
+static const prop_def P_SEO[] = {
+    P("url",S_STR,0), P("keywords",S_STR,0), P("md",S_BOOL,0), P("tab",S_STR,0),
+    P("mode","{\"type\":\"string\",\"enum\":[\"audit\",\"robots\",\"crawl\"]}",0),
+    P("max_pages","{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}",0),
+    P("delay_ms","{\"type\":\"integer\",\"minimum\":0,\"maximum\":60000}",0),
+};
+static const prop_def P_OTP[] = { P("name",S_STR,1) };
 
 #define NP(a) (sizeof(a) / sizeof((a)[0]))
 static const tool_def TOOLS[] = {
@@ -209,7 +215,8 @@ static const tool_def TOOLS[] = {
     {"targets","List all CDP targets (pages, iframes, workers, service workers).","targets",NULL,0,T_TARGETS},
     {"suspend","Virtually suspend idle tab(s) to free 100% RAM while keeping transparent tab handles.","suspend",P_SUSPEND,NP(P_SUSPEND),T_SUSPEND},
     {"wake","Wake a virtually suspended or hibernated tab.","wake",P_WAKE,NP(P_WAKE),T_WAKE},
-    {"seo_audit","Run an in-browser SEO audit of a URL or the current page.","seo",P_SEO,NP(P_SEO),T_SEO},
+    {"seo_audit","In-browser SEO: mode audit (one page, default), robots (robots.txt rules), crawl (same-origin BFS honouring robots.txt, max_pages, delay_ms).","seo",P_SEO,NP(P_SEO),T_SEO},
+    {"otp_code","Current TOTP 2FA code for a stored entry (by name or issuer). Seeds are added on the CLI (slimium otp add) and never shown.","otp",P_OTP,NP(P_OTP),T_OTP},
     {"login_url","Manual sign-in / persistent profile instructions.","login",NULL,0,T_LOGIN_URL},
     {"record","Forward arguments to the merged media module's record command.","record",P_ARGS,NP(P_ARGS),T_FORWARD},
     {"profile","Forward arguments to the merged profile module.","profile",P_ARGS,NP(P_ARGS),T_FORWARD},
@@ -562,10 +569,22 @@ static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const
     case T_WAKE:
         if (put_str(av, args, "id", NULL)) return -1;
         break;
-    case T_SEO:
-        av_add(av, "audit");
+    case T_SEO: {
+        static const char *const modes[] = {"audit","robots","crawl",NULL};
+        if (allowed(args, "mode", modes)) return -1;
+        char *mode = json_get_str(args, "mode");
+        av_add(av, mode ? mode : "audit");
+        int crawl = mode && !strcmp(mode, "crawl");
+        free(mode);
+        if (crawl && !json_get(args, "url", NULL)) return slim_seterr("crawl needs 'url'");
         if (put_str(av, args, "url", NULL) || put_str(av, args, "keywords", "--keywords") ||
-            put_flag(av, args, "md", "--md") || put_common(av, args)) return -1;
+            put_flag(av, args, "md", "--md") || put_num(av, args, "max_pages", "--max-pages") ||
+            put_num(av, args, "delay_ms", "--delay-ms") || put_common(av, args)) return -1;
+        break;
+    }
+    case T_OTP:
+        av_add(av, "code");
+        if (put_str(av, args, "name", NULL)) return -1;
         break;
     case T_CLI:
         if (put_named_array(av, args, "argv")) return -1;
