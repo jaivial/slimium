@@ -359,7 +359,10 @@ int dlg_log_count(const char *session, long *size) {
 }
 
 /* ---------------- the keeper ---------------- */
-typedef struct { char *sid, *tid, *url; int net, dlg; char *dtype, *dmsg, *durl; } hpage;
+/* One registered inject on one tab: settled (done), next try, the evaluate reply we wait for. */
+typedef struct { char *name; int done; long long next; long pend; } hinj;
+typedef struct { char *sid, *tid, *url; int net, dlg; char *dtype, *dmsg, *durl; hinj *inj; int ninj; } hpage;
+typedef struct { char name[64]; long long at; } hopen;
 typedef struct { char *guid, *file, *url; } hdl;
 typedef struct {
     const char *session;
@@ -373,6 +376,8 @@ typedef struct {
     char *sig, *ua, *ver, *req_path;
     long long req_seen, req_done; long req_cmd; int req_ok; char req_err[200];
     unsigned long long start;
+    int inj_any; long long inj_tick;   /* injects registered; next retry / keep_open pass */
+    hopen opened[16]; int nopened;      /* keep_open: last time each registration opened its URL */
 } hold_t;
 
 static volatile sig_atomic_t h_stop;
@@ -598,24 +603,100 @@ static void apply_grants(hold_t *h) {
     free(d);
 }
 
-static void apply_injects_page(hold_t *h, hpage *pg, const char *url) {
+static hinj *inj_get(hpage *pg, const char *name) {
+    for (int i = 0; i < pg->ninj; i++) if (!strcmp(pg->inj[i].name, name)) return &pg->inj[i];
+    pg->inj = xrealloc(pg->inj, sizeof *pg->inj * (size_t)(pg->ninj + 1));
+    hinj *s = &pg->inj[pg->ninj++];
+    memset(s, 0, sizeof *s);
+    s->name = xstrdup(name);
+    return s;
+}
+static void inj_free(hpage *pg) {
+    for (int i = 0; i < pg->ninj; i++) free(pg->inj[i].name);
+    free(pg->inj); pg->inj = NULL; pg->ninj = 0;
+}
+/* A result that means the script is in place (cu's contract). */
+static int inj_settled(const char *v) {
+    return v && (!strncmp(v, "ok", 2) || !strncmp(v, "started", 7) || !strncmp(v, "already", 7));
+}
+
+/* Evaluate the registrations matching this tab's URL. `fresh`: a new document (attach, navigation),
+ * so every one runs again. With retry_ms a registration is re-evaluated every retry_ms until it
+ * answers ok / started / already (a page whose app is not ready yet answers something else). */
+static void apply_injects_page(hold_t *h, hpage *pg, const char *url, int fresh) {
+    if (fresh) for (int i = 0; i < pg->ninj; i++) { pg->inj[i].done = 0; pg->inj[i].next = 0; pg->inj[i].pend = 0; }
     if (!url || !*url || !strcmp(url, "about:blank")) return;
     char p[PATH_MAX], *d = NULL; size_t n = 0; jv doc, item;
     if (hpath(h->session, ".injects.json", p) || read_file(p, &d, &n, 1 << 20)) return;
+    long long now = now_ms();
     if (json_parse(d, n, &doc) == 0 && doc.t == J_ARR) {
         size_t pos = 0;
         while (json_next(doc, &pos, NULL, &item)) {
-            char *match = json_get_str(item, "match");
-            char *js = json_get_str(item, "js");
-            if (match && js && qa_glob_match(match, url)) {
-                sbuf q = {0};
-                sb_puts(&q, "{\"expression\":"); sb_jstrz(&q, js);
-                sb_puts(&q, ",\"awaitPromise\":true,\"silent\":true}");
-                h_send(h, pg->sid, "Runtime.evaluate", q.p, 0);
-                sb_free(&q);
+            char *name = json_get_str(item, "name"), *match = json_get_str(item, "match"), *js = json_get_str(item, "js");
+            long retry = (long)json_get_num(item, "retry_ms", 0);
+            if (name && match && js && qa_glob_match(match, url)) {
+                hinj *st = inj_get(pg, name);
+                if (st->pend && now > st->next + 15000) st->pend = 0;   /* no answer: try again */
+                if (!st->done && !st->pend && now >= st->next) {
+                    sbuf q = {0};
+                    sb_puts(&q, "{\"expression\":"); sb_jstrz(&q, js);
+                    sb_puts(&q, ",\"awaitPromise\":true,\"returnByValue\":true,\"silent\":true}");
+                    long id = 0;
+                    if (cdp_send(&h->cdp, pg->sid, "Runtime.evaluate", q.p, &id) == 0) {
+                        if (retry > 0) { st->pend = id; st->next = now + retry; }
+                        else st->done = 1;   /* no retry: fire once per document, as before */
+                    }
+                    sb_free(&q);
+                }
             }
-            free(match); free(js);
+            free(name); free(match); free(js);
         }
+    }
+    free(d);
+}
+
+/* The reply to one of our evaluates: settled or not. 1 if it was ours. */
+static int inj_reply(hold_t *h, long id, jv doc) {
+    for (int i = 0; i < h->npg; i++)
+        for (int k = 0; k < h->pg[i].ninj; k++) {
+            hinj *st = &h->pg[i].inj[k];
+            if (!st->pend || st->pend != id) continue;
+            st->pend = 0;
+            char *v = json_get_str(doc, "result.result.value");
+            if (inj_settled(v)) st->done = 1;
+            free(v);
+            return 1;
+        }
+    return 0;
+}
+
+/* Every second while anything is registered: retries that are due, and keep_open (a registration
+ * whose pattern matches no tab opens its URL in a background tab, at most once a minute). */
+static void inject_tick(hold_t *h) {
+    char p[PATH_MAX], *d = NULL; size_t n = 0; jv doc, item;
+    h->inj_tick = now_ms() + 1000;
+    if (hpath(h->session, ".injects.json", p) || read_file(p, &d, &n, 1 << 20)) { h->inj_any = 0; return; }
+    if (json_parse(d, n, &doc) || doc.t != J_ARR || !json_len(doc)) { h->inj_any = 0; free(d); return; }
+    h->inj_any = 1;
+    for (int i = 0; i < h->npg; i++) apply_injects_page(h, &h->pg[i], h->pg[i].url, 0);
+    size_t pos = 0;
+    while (json_next(doc, &pos, NULL, &item)) {
+        char *name = json_get_str(item, "name"), *match = json_get_str(item, "match"), *ko = json_get_str(item, "keep_open");
+        if (name && match && ko && *ko) {
+            int any = 0;
+            for (int i = 0; i < h->npg && !any; i++) any = h->pg[i].url && qa_glob_match(match, h->pg[i].url);
+            hopen *o = NULL;
+            for (int i = 0; i < h->nopened; i++) if (!strcmp(h->opened[i].name, name)) o = &h->opened[i];
+            if (!o && h->nopened < 16) { o = &h->opened[h->nopened++]; snprintf(o->name, sizeof o->name, "%s", name); o->at = 0; }
+            if (!any && o && (!o->at || now_ms() - o->at >= 60000)) {
+                sbuf q = {0};
+                sb_puts(&q, "{\"url\":"); sb_jstrz(&q, ko); sb_puts(&q, ",\"background\":true}");
+                h_send(h, NULL, "Target.createTarget", q.p, 0);
+                sb_free(&q);
+                o->at = now_ms();
+            }
+        }
+        free(name); free(match); free(ko);
     }
     free(d);
 }
@@ -664,7 +745,8 @@ static void on_signal(hold_t *h) {
     if (!same) for (int i = 0; i < h->npg; i++) apply_page(h, &h->pg[i], 1, 0);
     if (dl_changed) apply_downloads(h);
     apply_grants(h);
-    for (int i = 0; i < h->npg; i++) apply_injects_page(h, &h->pg[i], h->pg[i].url);
+    for (int i = 0; i < h->npg; i++) apply_injects_page(h, &h->pg[i], h->pg[i].url, 1);
+    inject_tick(h);
     begin_ack(h);
     on_request(h);
 }
@@ -675,6 +757,7 @@ static void on_message(hold_t *h, char *msg, size_t len) {
     if (json_get(doc, "id", &v)) {
         long id = (long)json_int(v, -1);
         for (int i = 0; i < h->nids; i++) if (h->ids[i] == id) { h->ids[i] = h->ids[--h->nids]; break; }
+        if (inj_reply(h, id, doc)) return;
         if (h->req_cmd && id == h->req_cmd) {
             jv e, d;
             h->req_ok = !json_get(doc, "error", &e);
@@ -709,7 +792,7 @@ static void on_message(hold_t *h, char *msg, size_t len) {
             h_send(h, g->sid, "Page.enable", NULL, 1);
             apply_page(h, g, 0, 0);
             install_console(h, g);
-            apply_injects_page(h, g, g->url);
+            apply_injects_page(h, g, g->url, 1);
             h_send(h, g->sid, "Runtime.runIfWaitingForDebugger", NULL, 0);
         } else if (ns) h_send(h, ns, "Runtime.runIfWaitingForDebugger", NULL, 0);
         free(ns); free(tid); free(turl);
@@ -718,7 +801,7 @@ static void on_message(hold_t *h, char *msg, size_t len) {
         hpage *g = ds ? page_by(h, ds, NULL) : NULL;
         if (g) {
             int had = g->dlg;
-            page_dlg_clear(g); free(g->sid); free(g->tid); free(g->url);
+            page_dlg_clear(g); free(g->sid); free(g->tid); free(g->url); inj_free(g);
             *g = h->pg[--h->npg];
             if (had) pending_write(h);
         }
@@ -730,7 +813,7 @@ static void on_message(hold_t *h, char *msg, size_t len) {
             char *nu = json_get_str(pr, "frame.url");
             if (g && nu) {
                 free(g->url); g->url = nu;
-                apply_injects_page(h, g, g->url);
+                apply_injects_page(h, g, g->url, 1);
             } else free(nu);
         }
     } else if (json_str_eq(v, "Browser.downloadWillBegin")) {
@@ -784,6 +867,9 @@ static int hold_connect(hold_t *h) {
     begin_ack(h);
     apply_grants(h);
     apply_downloads(h);
+    /* first pass once auto-attach has reported the tabs that exist, so keep_open does not open a
+     * duplicate of a tab the browser restored */
+    h->inj_tick = now_ms() + 1500;
     return cdp_call(&h->cdp, NULL, "Target.setAutoAttach",
                     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":[{\"type\":\"page\",\"exclude\":false}]}",
                     5000, NULL, NULL);
@@ -824,7 +910,7 @@ int hold_main(ctx_t *c, int argc, char **argv) {
         struct pollfd fds[2] = {{h->cdp.w.fd, POLLIN, 0}, {pf[0], POLLIN, 0}};
         /* always poll (without waiting while messages are buffered): a busy event stream
          * (Network enabled on a heavy page) must not starve the notifications */
-        if (poll(fds, 2, avail ? 0 : h->want_ack ? 50 : 15000) < 0 && errno != EINTR) break;
+        if (poll(fds, 2, avail ? 0 : h->want_ack ? 50 : h->inj_any ? 1000 : 15000) < 0 && errno != EINTR) break;
         if (fds[1].revents & POLLIN) { char b[64]; while (read(pf[0], b, sizeof b) > 0) {} if (!h_stop) on_signal(h); }
         if (avail || (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             char *m; size_t n;
@@ -836,6 +922,7 @@ int hold_main(ctx_t *c, int argc, char **argv) {
             h->want_ack = 0; h->nids = 0; h->acked = h->ack_gen;
             h_write(h);
         }
+        if (now_ms() >= h->inj_tick) inject_tick(h);
         if (now_ms() > next_check) {   /* session stopped or replaced */
             slim_state s;
             if (state_load(h->session, &s)) break;

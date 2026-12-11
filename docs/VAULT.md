@@ -50,6 +50,18 @@ roots); the QR itself, decoded by slimium's own decoder (`src/qr.c`: Reed-Solomo
 an `<img>`, `<canvas>` or inline `<svg>` (a cross-origin image is read from a screenshot of its box); and the
 "can't scan? enter this key" text. Neither engine ships `BarcodeDetector`, so the decoder is what reads pixels.
 
+## Persistent scripts and permission grants (`inject`, `grant`)
+
+The session's keeper holds one DevTools connection for the life of the browser, so:
+
+- `grant add NAME --origin O --permission P[,P]` stays granted. CDP grants die with the connection
+  that issued them; the keeper re-applies them on every (re)connect.
+- `inject add NAME --match GLOB (--js CODE|--file F) [--retry-ms N] [--keep-open URL]` runs the script
+  in every matching tab, again after each navigation or reload. With `--retry-ms` it is re-evaluated
+  every N ms until it answers `ok…`, `started…` or `already…` (an app that is still loading answers
+  something else). With `--keep-open` the URL is opened in a background tab whenever no tab matches,
+  at most once a minute. This is what keeps a plugin bridge alive in a Figma file tab.
+
 ## Also from cu
 
 - `start --xvfb`: real window on a private Xvfb (`:100`+); for sites that treat headless differently.
