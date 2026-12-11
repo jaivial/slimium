@@ -636,6 +636,7 @@ static void apply_injects_page(hold_t *h, hpage *pg, const char *url, int fresh)
             long retry = (long)json_get_num(item, "retry_ms", 0);
             if (name && match && js && qa_glob_match(match, url)) {
                 hinj *st = inj_get(pg, name);
+                if (st->pend && now > st->next + 15000) st->pend = 0;   /* no answer: try again */
                 if (!st->done && !st->pend && now >= st->next) {
                     sbuf q = {0};
                     sb_puts(&q, "{\"expression\":"); sb_jstrz(&q, js);
@@ -866,7 +867,9 @@ static int hold_connect(hold_t *h) {
     begin_ack(h);
     apply_grants(h);
     apply_downloads(h);
-    h->inj_tick = 0;   /* first pass right away (keep_open on a fresh browser) */
+    /* first pass once auto-attach has reported the tabs that exist, so keep_open does not open a
+     * duplicate of a tab the browser restored */
+    h->inj_tick = now_ms() + 1500;
     return cdp_call(&h->cdp, NULL, "Target.setAutoAttach",
                     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":[{\"type\":\"page\",\"exclude\":false}]}",
                     5000, NULL, NULL);
