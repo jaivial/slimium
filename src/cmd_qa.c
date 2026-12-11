@@ -1440,7 +1440,7 @@ static int cmd_serp(ctx_t *c, int argc, char **argv) {
     for (int i = 0; i < argc; i++)   /* --geo may repeat */
         if (!strcmp(argv[i], "--geo") && i + 1 < argc && ng < 8) {
             geos[ng++] = argv[i + 1];
-            for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
+            for (int j = i; j + 2 < argc; j++) argv[j] = argv[j + 2];   /* argv[argc] may not exist (MCP) */
             argc -= 2; i--;
         }
     const char *uu = opt_val(c, &argc, argv, "--uule");
