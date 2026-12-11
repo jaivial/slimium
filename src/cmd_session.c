@@ -178,6 +178,13 @@ static int proc_alive(int pid) {
     free(s);
     return alive;
 }
+/* Bury the browser when it is our child (started in this process, as by `slimium mcp`). A zombie is
+ * gone for wait_gone yet still a member of its process group, so a stop that leaves one sits out its
+ * leftover wait on a browser that no longer exists. Not our child (a CLI that only found it):
+ * ECHILD, nothing to bury. */
+static void reap_browser(int pid) {
+    if (pid > 0) waitpid(pid, NULL, WNOHANG);
+}
 /* pid is alive and is the browser we launched on this port */
 static int proc_is_browser(int pid, int port) {
     if (!proc_alive(pid)) return 0;
@@ -302,6 +309,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
             state_free(&old);
             return slim_seterr("session '%s' already running (pid %d, port %d)", c->session, pid, port);
         }
+        if (!old.attached) reap_browser(old.pid); /* it died on its own; still ours to bury */
         state_free(&old);
         hold_stop(c->session);
         state_remove(c->session);
@@ -493,12 +501,15 @@ int cmd_stop(ctx_t *c, int argc, char **argv) {
                 wait_gone(s.pid, 2000);
             }
         }
+        reap_browser(s.pid);
         /* leftovers of the browser's own process group (only processes it spawned) */
         if (kill(-s.pid, 0) == 0) {
             long long dl = now_ms() + 2000;
             while (kill(-s.pid, 0) == 0 && now_ms() < dl) sleep_ms(50);
             if (kill(-s.pid, 0) == 0) kill(-s.pid, SIGKILL);
         }
+    } else {
+        reap_browser(s.pid); /* already dead: crashed or killed elsewhere while we were its parent */
     }
     state_remove(c->session);
     hold_cleanup(c->session);
