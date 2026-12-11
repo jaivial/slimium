@@ -275,6 +275,15 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
     }
     free(wsid);
     if (r) { free(tid); return -1; }
+    /* closeTarget answers before the target leaves the list: wait (bounded) so a `tabs` right
+     * after never shows the closed tab */
+    for (long long dl = now_ms() + 2000; now_ms() < dl; sleep_ms(25)) {
+        char *resp; jv arr, it; size_t pos = 0; int still = 0;
+        if (ctx_targets(c, &resp, &arr)) break;
+        while (json_next(arr, &pos, NULL, &it)) { char *id = json_get_str(it, "targetId"); if (id && !strcmp(id, tid)) still = 1; free(id); }
+        free(resp);
+        if (!still) break;
+    }
     if (c->tid && !strcmp(c->tid, tid)) {
         free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL;
         c->page_on = c->net_on = c->rt_on = 0;

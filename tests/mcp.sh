@@ -142,7 +142,8 @@ try:
     unified_cu = {"status", "close_tab", "act", "inspect", "mark", "marks", "console", "net",
                   "upload", "dialog", "downloads", "inject", "grant", "handoff", "close_context",
                   "session_save", "session_load", "diagnostics", "targets", "suspend", "wake",
-                  "seo_audit", "login_url", "otp_code"}
+                  "seo_audit", "login_url", "otp_code", "serp", "vault_status", "vault_fill",
+                  "vault_basic_auth", "vault_session", "ask_human", "ask_wait", "otp_capture"}
     check(original_24.issubset(names), "tools/list preserves all 24 original slimium tools")
     check(unified_cu.issubset(names), "tools/list includes all unified cu tools")
     check(names == (original_24 | unified_cu), "tools/list exact complete surface")

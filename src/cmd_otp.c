@@ -3,6 +3,8 @@
  * A seed is a permanent secret: no command ever prints it, and `list` shows only names,
  * issuers and accounts. C11 + libc only (own SHA-1). */
 #include "cmd.h"
+#include "qr.h"
+#include "b64.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -206,9 +208,136 @@ static int store_find(const char *name, otp_t *o, char *found, size_t fn) {
     return 0;
 }
 
+static int cmd_otp(ctx_t *c, int argc, char **argv);
+
+/* Find a 2FA enrollment seed on the current page: an otpauth:// URI anywhere in the DOM (links,
+ * attributes, QR image URLs, text, shadow roots, same-origin frames), the browser's
+ * BarcodeDetector on QR-looking images when the engine has one, or the "can't scan? enter this
+ * key" base32 text. Returns {uri} or {seed} or {none, qr:n}. */
+static const char OTP_FIND_JS[] =
+"(async function(){var re=/otpauth(?:%3A|:)(?:%2F|\\/){2}[^\\s\"'<>]+/i,docs=[document];"
+"try{[...document.querySelectorAll('iframe')].forEach(function(f){try{if(f.contentDocument)docs.push(f.contentDocument)}catch(e){}})}catch(e){}"
+"function dec(u){try{u=decodeURIComponent(u)}catch(e){}return u.replace(/&amp;/g,'&')}"
+"function walk(root,cb){cb(root);root.querySelectorAll('*').forEach(function(e){cb(e);if(e.shadowRoot)walk(e.shadowRoot,cb)})}"
+"var found=null;for(var d of docs){walk(d,function(e){if(found||!e.attributes)return;for(var a of e.attributes){var m=re.exec(a.value)||re.exec(dec(a.value));if(m){found=dec(m[0]);return}}});"
+"if(!found){var m=re.exec(d.body?d.body.innerText:'');if(m)found=dec(m[0])}if(!found){var m2=re.exec(d.documentElement.innerHTML);if(m2)found=dec(m2[0])}}"
+"if(found)return {uri:found};"
+"var imgs=[...document.querySelectorAll('img,canvas,svg')].filter(function(e){var r=e.getBoundingClientRect();return r.width>=64&&r.height>=64&&r.width/r.height>0.7&&r.width/r.height<1.43});"
+"if(typeof BarcodeDetector!=='undefined'){try{var bd=new BarcodeDetector({formats:['qr_code']});for(var el of imgs){var src=el;"
+"if(el.tagName==='svg'||el.tagName==='SVG'){var im=new Image();im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(el));await im.decode();src=im}"
+"var codes=await bd.detect(src);for(var cd of codes)if(/^otpauth:/i.test(cd.rawValue))return {uri:cd.rawValue}}}catch(e){}}"
+"var hint=/(secret|setup key|clave|key|código|code|manual|can.?t scan|no puedes escanear|enter this)/i,best=null;"
+"walk(document,function(e){if(best||!e.childNodes)return;for(var n of e.childNodes){if(n.nodeType!==3)continue;var t=n.nodeValue.trim().replace(/[\\s-]/g,'');"
+"if(/^[A-Z2-7]{16,128}=*$/i.test(t)&&/[2-7]/.test(t)){var ctx=(e.closest('section,div,form,li,p')||e).innerText||'';if(hint.test(ctx)){best=t.toUpperCase();return}}}});"
+"if(best)return {seed:best};return {none:true,qr:imgs.length}})()";
+
+
+/* Pixels of QR-looking element #i as a 1-bit bitmap (dark = 1), or {tainted, rect} when a
+ * cross-origin image blocks reading it. With `src` (a data URL of a screenshot clip) it reads that. */
+static const char QR_PIX_JS[] =
+"(async function(i,src){function cands(){return [...document.querySelectorAll('img,canvas,svg')].filter(function(e){var r=e.getBoundingClientRect();"
+"return r.width>=48&&r.height>=48&&r.width/r.height>0.7&&r.width/r.height<1.43}).sort(function(a,b){var h=/(qr|otp|2fa|totp|authenticator)/i;"
+"function sc(e){var t=[e.alt,e.id,e.className&&e.className.baseVal!==undefined?e.className.baseVal:e.className,e.getAttribute('aria-label'),e.parentElement&&e.parentElement.className].join(' ');"
+"var r=e.getBoundingClientRect();return (h.test(t)?1e9:0)+r.width*r.height}return sc(b)-sc(a)})}"
+"var el=cands()[i];if(!el&&!src)return null;var img=null,W,H;"
+"if(src){img=new Image();img.src=src;await img.decode();W=img.naturalWidth;H=img.naturalHeight}"
+"else if(el.tagName==='CANVAS'){W=el.width;H=el.height}"
+"else if(el.tagName.toLowerCase()==='svg'){var r0=el.getBoundingClientRect();img=new Image();img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(el).replace('<svg','<svg shape-rendering=\"crispEdges\"'));"
+"await img.decode();W=Math.max(img.naturalWidth||0,Math.round(r0.width*4));H=Math.max(img.naturalHeight||0,Math.round(r0.height*4))}"
+"else{img=el;if(!img.complete)await img.decode().catch(function(){});W=img.naturalWidth;H=img.naturalHeight}"
+"if(!W||!H||W*H>4e6)return null;var cv=document.createElement('canvas');cv.width=W;cv.height=H;var x=cv.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,W,H);"
+"x.imageSmoothingEnabled=false;x.drawImage(img||el,0,0,W,H);var d;try{d=x.getImageData(0,0,W,H).data}catch(e){var r=el.getBoundingClientRect();"
+"return {tainted:true,x:r.left+scrollX,y:r.top+scrollY,w:r.width,h:r.height}}"
+"var lo=255,hi=0,L=new Uint8Array(W*H);for(var k=0;k<W*H;k++){var v=(d[4*k]*299+d[4*k+1]*587+d[4*k+2]*114)/1000;L[k]=v;if(v<lo)lo=v;if(v>hi)hi=v}"
+"if(hi-lo<60)return null;var t=(lo+hi)/2,out=new Uint8Array(Math.ceil(W*H/8));for(var k=0;k<W*H;k++)if(L[k]<t)out[k>>3]|=128>>(k&7);"
+"var s='';for(var k=0;k<out.length;k+=8192)s+=String.fromCharCode.apply(null,out.subarray(k,k+8192));return {w:W,h:H,b:btoa(s)}})";
+
+static int qr_from_js(ctx_t *c, int idx, const char *src, char *out, size_t outn, int *tainted, double rect[4]) {
+    sbuf js = {0};
+    sb_puts(&js, QR_PIX_JS); sb_printf(&js, "(%d,", idx);
+    if (src) sb_jstrz(&js, src); else sb_puts(&js, "null");
+    sb_putc(&js, ')');
+    char *resp; jv o, val;
+    int r = ctx_eval(c, js.p, &resp, &o);
+    sb_free(&js);
+    if (r) return -1;
+    *tainted = 0;
+    if (!json_get(o, "value", &val) || val.t != J_OBJ) { free(resp); return -1; }
+    jv tv;
+    if (json_get(val, "tainted", &tv) && json_bool(tv)) {
+        *tainted = 1;
+        rect[0] = json_get_num(val, "x", 0); rect[1] = json_get_num(val, "y", 0);
+        rect[2] = json_get_num(val, "w", 0); rect[3] = json_get_num(val, "h", 0);
+        free(resp); return -1;
+    }
+    int w = (int)json_get_num(val, "w", 0), h = (int)json_get_num(val, "h", 0);
+    char *b = json_get_str(val, "b");
+    free(resp);
+    if (!b || w <= 0 || h <= 0) { free(b); return -1; }
+    long n = b64_decode(b, strlen(b), (unsigned char *)b);
+    int k = -1;
+    if (n >= ((long)w * h + 7) / 8) k = qr_decode((const unsigned char *)b, w, h, out, outn);
+    free(b);
+    return k;
+}
+
+/* Decode the page's QR-looking elements (most likely first). 0 and *uri set when one holds otpauth. */
+static int qr_capture(ctx_t *c, int ncand, char **uri) {
+    char txt[4096];
+    for (int i = 0; i < ncand && i < 6; i++) {
+        int tainted = 0; double rc[4];
+        int k = qr_from_js(c, i, NULL, txt, sizeof txt, &tainted, rc);
+        if (k <= 0 && tainted && rc[2] > 0) {
+            /* cross-origin image: screenshot that rectangle, then read the PNG as a data URL */
+            char p[256], *resp; jv res, data;
+            snprintf(p, sizeof p, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":%.1f,\"y\":%.1f,\"width\":%.1f,\"height\":%.1f,\"scale\":3}}", rc[0], rc[1], rc[2], rc[3]);
+            if (ctx_call(c, 1, "Page.captureScreenshot", p, &resp, &res) == 0 && json_get(res, "data", &data) && data.t == J_STR) {
+                sbuf u = {0}; sb_puts(&u, "data:image/png;base64,"); sb_add(&u, data.p + 1, data.n - 2);
+                k = qr_from_js(c, i, u.p, txt, sizeof txt, &tainted, rc);
+                sb_free(&u);
+            }
+            if (resp) free(resp);
+        }
+        if (k > 0 && !strncasecmp(txt, "otpauth://", 10)) { *uri = xstrdup(txt); memset(txt, 0, sizeof txt); return 0; }
+    }
+    memset(txt, 0, sizeof txt);
+    return -1;
+}
+
+static int otp_capture(ctx_t *c, int argc, char **argv) {
+    const char *iss = opt_val(c, &argc, argv, "--issuer");
+    const char *acc = opt_val(c, &argc, argv, "--account");
+    if (opt_done(c, &argc, argv) || argc != 1) return usage_err(c, "otp capture NAME [--issuer I] [--account A]");
+    if (!valid_name(argv[0])) return usage_err(c, "bad otp name (letters, digits, - _ . @)");
+    if (ctx_page(c)) return -1;
+    char *resp; jv o, val;
+    if (ctx_eval(c, OTP_FIND_JS, &resp, &o) || !json_get(o, "value", &val)) return slim_seterr("could not read the page");
+    char *uri = json_get_str(val, "uri"), *seed = json_get_str(val, "seed");
+    int nqr = (int)json_get_num(val, "qr", 0);
+    free(resp);
+    int from_qr = 0;
+    if (!uri && !seed && nqr && qr_capture(c, nqr, &uri) == 0) from_qr = 1;
+    char *secret = uri ? uri : seed;
+    if (!secret) {
+        out_i(c, "qr_candidates", nqr);
+        return slim_seterr(nqr ? "found %d QR-like images but none decoded to an otpauth URI; click the page's \"can't scan it?\" link to show the key, then retry" :
+                                 "no 2FA setup QR, otpauth URI or setup key on this page", nqr);
+    }
+    char *av[8] = {"add", argv[0], secret}; int n = 3;
+    if (iss) { av[n++] = "--issuer"; av[n++] = (char *)iss; }
+    if (acc) { av[n++] = "--account"; av[n++] = (char *)acc; }
+    av[n] = NULL;
+    int r = cmd_otp(c, n, av);
+    out_s(c, "source", from_qr ? "qr" : uri ? "otpauth" : "setup-key");
+    memset(secret, 0, strlen(secret));
+    free(uri); free(seed);
+    return r;
+}
+
 static int cmd_otp(ctx_t *c, int argc, char **argv) {
     if (argc < 1) return usage_err(c, "otp add NAME SEED|otpauth://... [--issuer I] [--account A] | code NAME|--seed S|--uri U | list | rm NAME");
     const char *sub = argv[0]; argc--; argv++;
+    if (!strcmp(sub, "capture")) return otp_capture(c, argc, argv);
     if (!strcmp(sub, "code")) {
         const char *seed = opt_val(c, &argc, argv, "--seed");
         const char *uri = opt_val(c, &argc, argv, "--uri");
@@ -237,9 +366,15 @@ static int cmd_otp(ctx_t *c, int argc, char **argv) {
         const char *acc = opt_val(c, &argc, argv, "--account");
         if (opt_done(c, &argc, argv) || argc != 2) return usage_err(c, "otp add NAME SEED|otpauth://... [--issuer I] [--account A]");
         if (!valid_name(argv[0])) return usage_err(c, "bad otp name (letters, digits, - _ . @)");
+        char line[1024];
+        if (!strcmp(argv[1], "-")) {   /* seed on stdin: never in argv / ps */
+            if (!fgets(line, sizeof line, stdin)) return slim_seterr("no seed on stdin");
+            line[strcspn(line, "\r\n")] = 0;
+            argv[1] = line;
+        }
         otp_t o;
         if (!strncasecmp(argv[1], "otpauth://", 10)) { if (parse_uri(argv[1], &o)) return -1; }
-        else { memset(&o, 0, sizeof o); o.digits = 6; o.period = 30; snprintf(o.secret, sizeof o.secret, "%s", argv[1]); }
+        else { memset(&o, 0, sizeof o); o.digits = 6; o.period = 30; { size_t sl = strlen(argv[1]); if (sl >= sizeof o.secret) return slim_seterr("seed too long"); memcpy(o.secret, argv[1], sl + 1); } }
         if (iss) snprintf(o.issuer, sizeof o.issuer, "%s", iss);
         if (acc) snprintf(o.account, sizeof o.account, "%s", acc);
         char probe[16];
@@ -266,6 +401,7 @@ static int cmd_otp(ctx_t *c, int argc, char **argv) {
         if (r) return -1;
         out_s(c, "name", argv[0]); out_s(c, "issuer", o.issuer); out_s(c, "account", o.account);
         out_t(c, "stored otp %s%s%s (the seed is never shown again)", argv[0], o.issuer[0] ? " for " : "", o.issuer);
+        memset(line, 0, sizeof line);
         return 0;
     }
     if (!strcmp(sub, "list")) {
@@ -325,7 +461,7 @@ static int cmd_otp(ctx_t *c, int argc, char **argv) {
 }
 
 static const cmd_def OTP_COMMANDS[] = {
-    {"otp", cmd_otp, 0, "add NAME SEED|otpauth://.. | code NAME|--seed S|--uri U | list | rm NAME  TOTP 2FA codes (seeds never shown)"},
+    {"otp", cmd_otp, 0, "add NAME SEED|otpauth://..|- (stdin) | capture NAME (from the 2FA setup page) | code NAME|--seed S|--uri U | list | rm NAME  TOTP 2FA codes (seeds never shown)"},
 };
 const cmd_def *slim_otp_commands(size_t *count) {
     *count = sizeof OTP_COMMANDS / sizeof OTP_COMMANDS[0];

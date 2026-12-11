@@ -434,6 +434,101 @@ static int vault_cred(ctx_t *c, int argc, char **argv) {
     return usage_err(c, "unknown vault cred subcommand '%s' (add|list|rm)", sub);
 }
 
+
+/* ---- used by `ask` (the person's login form) and `vault import` ---- */
+/* Add or replace credentials. items: JSON array of {domain,username,password}. Needs the vault
+ * unlocked (cached key). Returns the number stored, -1 on error; last id into idout. */
+int slim_vault_put_creds(const char *items, size_t n, char *idout, size_t idn) {
+    vault_t v;
+    if (vault_open(&v, 0, 0)) return -1;
+    jv add; if (json_parse(items, n, &add) || add.t != J_ARR) { vault_free(&v); return slim_seterr("expected a JSON array"); }
+    jv cr, se; get_parts(&v, &cr, &se);
+    long maxid = 0; size_t pos = 0; jv it;
+    while (json_next(cr, &pos, NULL, &it)) { char *id = json_get_str(it, "id"); if (id && id[0] == 'c' && atol(id + 1) > maxid) maxid = atol(id + 1); free(id); }
+    sbuf a = {0}; sb_putc(&a, '['); int k = 0, stored = 0;
+    pos = 0;
+    while (json_next(cr, &pos, NULL, &it)) {
+        char *d = json_get_str(it, "domain"), *u = json_get_str(it, "username");
+        int replaced = 0; size_t ap = 0; jv x;
+        while (json_next(add, &ap, NULL, &x)) {
+            char *d2 = json_get_str(x, "domain"), *u2 = json_get_str(x, "username");
+            if (d && u && d2 && u2 && !strcasecmp(d, d2) && !strcmp(u, u2)) replaced = 1;
+            free(d2); free(u2);
+        }
+        free(d); free(u);
+        if (replaced) continue;
+        if (k++) sb_putc(&a, ',');
+        sb_add(&a, it.p, it.n);
+    }
+    size_t ap = 0; jv x;
+    while (json_next(add, &ap, NULL, &x)) {
+        char *d = json_get_str(x, "domain"), *u = json_get_str(x, "username"), *pw = json_get_str(x, "password");
+        if (d && *d && u && pw) {
+            if (k++) sb_putc(&a, ',');
+            snprintf(idout, idn, "c%ld", ++maxid);
+            sb_puts(&a, "{\"id\":"); sb_jstrz(&a, idout);
+            sb_puts(&a, ",\"domain\":"); sb_jstrz(&a, d);
+            sb_puts(&a, ",\"username\":"); sb_jstrz(&a, u);
+            sb_puts(&a, ",\"password\":"); sb_jstrz(&a, pw);
+            sb_printf(&a, ",\"added\":%lld}", (long long)time(NULL));
+            stored++;
+        }
+        if (pw) { sc_wipe(pw, strlen(pw)); free(pw); }
+        free(d); free(u);
+    }
+    sb_putc(&a, ']');
+    sbuf b = {0}; build_plain(&b, a.p, a.n, se.p, se.n);
+    sc_wipe(a.p, a.n); sb_free(&a);
+    vault_set_plain(&v, &b);
+    int r = vault_write(&v);
+    vault_free(&v);
+    return r ? -1 : stored;
+}
+/* Merge sessions: JSON object DOMAIN -> {cookies:[...],localStorage:{...},origin}. */
+static int vault_put_sessions(const char *obj, size_t n) {
+    vault_t v;
+    if (vault_open(&v, 0, 0)) return -1;
+    jv add; if (json_parse(obj, n, &add) || add.t != J_OBJ) { vault_free(&v); return slim_seterr("sessions must be an object"); }
+    jv cr, se; get_parts(&v, &cr, &se);
+    sbuf so = {0}; sb_putc(&so, '{'); int sn = 0; size_t sp = 0; jv sk, sv;
+    while (json_next(se, &sp, &sk, &sv)) {
+        char *d = json_str(sk); int dup = d && json_get(add, d, NULL); free(d);
+        if (dup) continue;
+        if (sn++) sb_putc(&so, ',');
+        sb_add(&so, sk.p, sk.n); sb_putc(&so, ':'); sb_add(&so, sv.p, sv.n);
+    }
+    sp = 0;
+    while (json_next(add, &sp, &sk, &sv)) {
+        if (sn++) sb_putc(&so, ',');
+        sb_add(&so, sk.p, sk.n); sb_putc(&so, ':'); sb_add(&so, sv.p, sv.n);
+    }
+    sb_putc(&so, '}');
+    sbuf b = {0}; build_plain(&b, cr.p, cr.n, so.p, so.n);
+    sc_wipe(so.p, so.n); sb_free(&so);
+    vault_set_plain(&v, &b);
+    int r = vault_write(&v);
+    vault_free(&v);
+    return r ? -1 : (int)json_len(add);
+}
+int slim_vault_unlocked(void) { uint8_t k[32]; int r = keycache_load(k) == 0; sc_wipe(k, sizeof k); return r; }
+
+/* vault import < {"credentials":[...],"sessions":{...}}  (e.g. from tools/cu-vault-import.py) */
+static int vault_import(ctx_t *c, int argc, char **argv) {
+    if (opt_done(c, &argc, argv) || argc) return usage_err(c, "vault import  < JSON {credentials:[{domain,username,password}],sessions:{DOMAIN:{cookies,localStorage}}}");
+    char *d; size_t n;
+    if (read_fd_all(0, &d, &n, 64u << 20)) return -1;
+    jv doc, cr, se; int nc = 0, ns = 0, r = 0;
+    if (json_parse(d, n, &doc) || doc.t != J_OBJ) { sc_wipe(d, n); free(d); return slim_seterr("stdin is not a JSON object"); }
+    char id[24] = "";
+    if (json_get(doc, "credentials", &cr) && json_len(cr)) { nc = slim_vault_put_creds(cr.p, cr.n, id, sizeof id); if (nc < 0) r = -1; }
+    if (!r && json_get(doc, "sessions", &se) && json_len(se)) { ns = vault_put_sessions(se.p, se.n); if (ns < 0) r = -1; }
+    sc_wipe(d, n); free(d);
+    if (r) return -1;
+    out_i(c, "credentials", nc); out_i(c, "sessions", ns);
+    out_t(c, "imported %d credentials and %d sessions", nc, ns);
+    return 0;
+}
+
 /* Find the credential for a host (and an optional username). Returns malloc'd username/password. */
 static int cred_for(vault_t *v, const char *host, const char *user, char **u_out, char **p_out, char **id_out) {
     jv cr, se; get_parts(v, &cr, &se);
@@ -505,6 +600,58 @@ static int vault_fill(ctx_t *c, int argc, char **argv) {
         out_t(c, "filled %s%s%s for %s (%s)", have_u ? "username" : "", have_u && have_p ? " and " : "", have_p ? "password" : "", host, id);
     }
     free(u); free(id); free(host);
+    return r;
+}
+
+
+static void pct(sbuf *b, const char *s) {
+    for (; *s; s++) { unsigned char ch = (unsigned char)*s;
+        if (isalnum(ch) || strchr("-._~", ch)) sb_putc(b, (char)ch); else sb_printf(b, "%%%02X", ch); }
+}
+/* HTTP basic auth: navigate once with the credential in the URL's userinfo (Chrome keeps it in
+ * its auth cache for the realm, so later requests and subresources authenticate). The URL with
+ * the password goes straight to Page.navigate and is never printed. */
+static int vault_basic(ctx_t *c, int argc, char **argv) {
+    const char *user = opt_val(c, &argc, argv, "--user");
+    if (opt_done(c, &argc, argv) || argc > 1) return usage_err(c, "vault basic-auth [URL] [--user U]");
+    if (ctx_page(c)) return -1;
+    char *url = NULL;
+    if (argc) url = xstrdup(argv[0]);
+    else { char *r; jv o; if (ctx_eval(c, "location.href", &r, &o) == 0) { url = json_get_str(o, "value"); free(r); } }
+    if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))) { free(url); return slim_seterr("basic-auth needs an http(s) URL"); }
+    char *hs = strstr(url, "://") + 3, *he = hs + strcspn(hs, "/?#");
+    char *at = memchr(hs, '@', (size_t)(he - hs));
+    if (at) hs = at + 1;
+    char host[256]; size_t hl = strcspn(hs, ":/?#"); if (hl >= sizeof host) hl = sizeof host - 1;
+    memcpy(host, hs, hl); host[hl] = 0;
+    vault_t v;
+    if (vault_open(&v, 0, 0)) { free(url); return -1; }
+    char *u = NULL, *p = NULL, *id = NULL;
+    int r = cred_for(&v, host, user, &u, &p, &id);
+    vault_free(&v);
+    if (r) { free(url); return -1; }
+    sbuf nu = {0};
+    sb_add(&nu, url, (size_t)(strstr(url, "://") + 3 - url));
+    pct(&nu, u); sb_putc(&nu, ':'); pct(&nu, p); sb_putc(&nu, '@'); sb_puts(&nu, hs);
+    sbuf prm = {0}; sb_puts(&prm, "{\"url\":"); sb_jstrz(&prm, nu.p); sb_putc(&prm, '}');
+    char *resp; jv res;
+    r = ctx_call(c, 1, "Page.navigate", prm.p, &resp, &res);
+    sc_wipe(nu.p, nu.n); sb_free(&nu); sc_wipe(prm.p, prm.n); sb_free(&prm);
+    sc_wipe(p, strlen(p)); free(p);
+    if (!r) {
+        char *e = json_get_str(res, "errorText"); free(resp);
+        if (e && *e) { r = slim_seterr("navigation failed: %s", e); }
+        free(e);
+    }
+    if (!r) {
+        ctx_wait_load(c, "Page.loadEventFired", c->timeout_set ? c->timeout : 15000);
+        char *r2; jv o; int status = 0;
+        if (ctx_eval(c, "(performance.getEntriesByType('navigation')[0]||{}).responseStatus||0", &r2, &o) == 0) { status = (int)json_get_num(o, "value", 0); free(r2); }
+        out_s(c, "credential", id); out_s(c, "host", host); if (status) out_i(c, "status", status);
+        out_t(c, "basic auth for %s as %s (%s)%s", host, u, id, status == 401 ? ": the server still says 401" : "");
+        if (status == 401) r = slim_seterr("the server rejected the vault credential for %s (401)", host);
+    }
+    free(u); free(id); free(url);
     return r;
 }
 
@@ -640,6 +787,8 @@ static int cmd_vault(ctx_t *c, int argc, char **argv) {
     if (!strcmp(sub, "cred") || !strcmp(sub, "creds")) return vault_cred(c, argc - 1, argv + 1);
     if (!strcmp(sub, "fill")) return vault_fill(c, argc - 1, argv + 1);
     if (!strcmp(sub, "session") || !strcmp(sub, "sessions")) return vault_session(c, argc - 1, argv + 1);
+    if (!strcmp(sub, "basic-auth")) return vault_basic(c, argc - 1, argv + 1);
+    if (!strcmp(sub, "import")) return vault_import(c, argc - 1, argv + 1);
     if (!strcmp(sub, "selftest")) {
         char why[200]; int r = sc_selftest(why, sizeof why);
         out_t(c, "%s", why); out_b(c, "passed", !r);
@@ -649,7 +798,7 @@ static int cmd_vault(ctx_t *c, int argc, char **argv) {
 }
 
 static const cmd_def VAULT_COMMANDS[] = {
-    {"vault", cmd_vault, 0, "init|unlock [--ttl S]|lock|status|passwd|cred add|list|rm|fill [DOMAIN] [--submit]|session save|load|list|rm  encrypted credentials and sessions"},
+    {"vault", cmd_vault, 0, "init|unlock [--ttl S]|lock|status|passwd|cred add|list|rm|import|fill [DOMAIN] [--submit]|basic-auth [URL]|session save|load|list|rm  encrypted credentials and sessions"},
 };
 const cmd_def *slim_vault_commands(size_t *count) {
     *count = sizeof VAULT_COMMANDS / sizeof VAULT_COMMANDS[0];

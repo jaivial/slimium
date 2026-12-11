@@ -19,6 +19,14 @@ FORM = b"""<!doctype html><title>Login</title><form method=post action=/login>
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        if self.path.startswith('/basic'):
+            import base64
+            want = 'Basic ' + base64.b64encode(b'basicuser:' + open(T + '/bpw').read().encode()).decode()
+            if self.headers.get('Authorization') != want:
+                self.send_response(401); self.send_header('WWW-Authenticate', 'Basic realm="t"'); self.end_headers(); return
+            open(T + '/basic-hits', 'a').write(self.path + '\n')
+            body = b'<title>Basic OK</title><img src="/basic/sub.png">'
+            self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers(); self.wfile.write(body); return
         if self.path.startswith('/account'):
             ok = 'sid=good' in (self.headers.get('Cookie') or '')
             body = (b'<title>Account</title><h1>Welcome back</h1>' if ok else b'<title>Login</title><h1>Not signed in</h1>')
@@ -62,6 +70,15 @@ $S --session vt nav http://127.0.0.1:$HPORT/account >/dev/null
 ck session-restored '[ "$($S --session vt title)" = Account ]'
 ck no-secret-in-any-output "! grep -q -e $SITEPW -e 'sid=good' -e '\"good\"' $OUT"
 
+# ---- HTTP basic auth from the vault
+BPW='b4sic:p@ss/w%rd'; printf '%s' "$BPW" > $T/bpw
+printf '%s\n' "$BPW" | run vault cred add localhost --user basicuser --password-stdin >/dev/null
+run --session vt vault basic-auth http://localhost:$HPORT/basic/page >/dev/null
+ck basic-auth-page '[ "$($S --session vt title)" = "Basic OK" ]'
+sleep 0.5
+ck basic-auth-subresource "grep -q '^/basic/sub.png' $T/basic-hits"
+ck basic-auth-url-clean "! $S --session vt url | grep -q basicuser"
+ck no-basic-secret-in-output "! grep -qF -e \"$BPW\" -e 'b4sic' $OUT"
 cp $SLIM_VAULT_FILE $T/v.bak
 python3 - "$SLIM_VAULT_FILE" <<'PY'
 import json,sys,base64

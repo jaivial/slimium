@@ -29,7 +29,8 @@ typedef enum {
     T_SHOT, T_VIEWPORT, T_CLI, T_BATCH, T_CDP,
     T_ACT, T_INSPECT, T_MARK, T_MARKS, T_CONSOLE, T_NET, T_UPLOAD, T_DIALOG,
     T_DOWNLOADS, T_INJECT, T_GRANT, T_HANDOFF, T_CLOSE_CTX, T_SESSION_SAVE,
-    T_SESSION_LOAD, T_DIAGNOSTICS, T_TARGETS, T_SUSPEND, T_WAKE, T_SEO, T_LOGIN_URL, T_OTP
+    T_SESSION_LOAD, T_DIAGNOSTICS, T_TARGETS, T_SUSPEND, T_WAKE, T_SEO, T_LOGIN_URL, T_OTP,
+    T_SERP, T_VAULT_STATUS, T_VAULT_FILL, T_VAULT_SESSION, T_ASK, T_ASK_WAIT, T_OTP_CAPTURE, T_VAULT_BASIC
 } tool_kind;
 typedef struct {
     const char *name, *description, *command;
@@ -42,7 +43,7 @@ static const prop_def P_START[] = {
     P("profile","{\"type\":\"string\",\"enum\":[\"off\",\"balanced\",\"max\"]}",0),
     P("userDataDir",S_STR,0), P("headful",S_BOOL,0),
     P("window","{\"type\":\"string\",\"pattern\":\"^[0-9]+x[0-9]+$\"}",0),
-    P("noGovernor",S_BOOL,0), P("engine",S_STR,0),
+    P("noGovernor",S_BOOL,0), P("engine",S_STR,0), P("xvfb",S_BOOL,0),
 };
 static const prop_def P_TABS[] = {
     P("gc",S_BOOL,0), P("stats",S_BOOL,0), P("suspend",S_BOOL,0),
@@ -173,6 +174,24 @@ static const prop_def P_SEO[] = {
 };
 static const prop_def P_OTP[] = { P("name",S_STR,1) };
 
+static const prop_def P_SERP[] = {
+    P("query",S_STR,1), P("geo","{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":8}",0),
+    P("hl",S_STR,0), P("gl",S_STR,0), P("num","{\"type\":\"integer\",\"minimum\":1,\"maximum\":100}",0), P("compare",S_BOOL,0),
+};
+static const prop_def P_VFILL[] = { P("domain",S_STR,0), P("user",S_STR,0), P("submit",S_BOOL,0), P("tab",S_STR,0) };
+static const prop_def P_VSESS[] = {
+    P("action","{\"type\":\"string\",\"enum\":[\"save\",\"load\",\"list\"]}",1), P("domain",S_STR,0), P("tab",S_STR,0),
+};
+static const prop_def P_ASK[] = {
+    P("kind","{\"type\":\"string\",\"enum\":[\"login\",\"otp\",\"live\"]}",1), P("domain",S_STR,0), P("reason",S_STR,0),
+    P("ttl_s","{\"type\":\"integer\",\"minimum\":30,\"maximum\":3600}",0), P("tab",S_STR,0),
+};
+static const prop_def P_ASKW[] = {
+    P("id",S_STR,1), P("timeout_s","{\"type\":\"number\",\"minimum\":1,\"maximum\":3600}",0),
+    P("fill",S_STR,0), P("submit",S_BOOL,0), P("tab",S_STR,0),
+};
+static const prop_def P_VBASIC[] = { P("url",S_STR,0), P("user",S_STR,0), P("tab",S_STR,0) };
+static const prop_def P_OTPCAP[] = { P("name",S_STR,1), P("issuer",S_STR,0), P("account",S_STR,0), P("tab",S_STR,0) };
 #define NP(a) (sizeof(a) / sizeof((a)[0]))
 static const tool_def TOOLS[] = {
     {"browser_status","Browser/session liveness, profile, tabs, and memory.","status",NULL,0,T_STATUS},
@@ -217,7 +236,15 @@ static const tool_def TOOLS[] = {
     {"wake","Wake a virtually suspended or hibernated tab.","wake",P_WAKE,NP(P_WAKE),T_WAKE},
     {"seo_audit","In-browser SEO: mode audit (one page, default), robots (robots.txt rules), crawl (same-origin BFS honouring robots.txt, max_pages, delay_ms).","seo",P_SEO,NP(P_SEO),T_SEO},
     {"otp_code","Current TOTP 2FA code for a stored entry (by name or issuer). Seeds are added on the CLI (slimium otp add) and never shown.","otp",P_OTP,NP(P_OTP),T_OTP},
-    {"login_url","Manual sign-in / persistent profile instructions.","login",NULL,0,T_LOGIN_URL},
+    {"serp","Google results as seen from one or more locations (geo: [\"Sevilla,Andalusia,Spain\", ...]); compare:true lists domains whose rank differs. Run on a start xvfb:true browser if Google challenges headless.","serp",P_SERP,NP(P_SERP),T_SERP},
+    {"vault_status","Encrypted vault: exists/locked, number of credentials and saved sessions. The person unlocks it on the CLI (slimium vault unlock).","vault",NULL,0,T_VAULT_STATUS},
+    {"vault_fill","Fill the current page's login form with the vault credential for its domain (submit:true presses Enter). The password is typed, never returned.","vault",P_VFILL,NP(P_VFILL),T_VAULT_FILL},
+    {"vault_basic_auth","Sign in to an HTTP basic-auth site (url, default the current page) with the vault credential for its host; the browser keeps it for later requests. Never returns the password.","vault",P_VBASIC,NP(P_VBASIC),T_VAULT_BASIC},
+    {"vault_session","Encrypted sessions: save the current site's cookies+localStorage, load one into the browser, or list them.","vault",P_VSESS,NP(P_VSESS),T_VAULT_SESSION},
+    {"ask_human","Hand a step to a person by link: kind login (username+password form, stored in the vault), otp (one-time code), live (watch and drive this tab for a captcha / 'confirm it's you'). Returns {id,url}: give the url to the person, then call ask_wait.","ask",P_ASK,NP(P_ASK),T_ASK},
+    {"ask_wait","Block until the person answers an ask_human link. otp + fill:SELECTOR types the code without returning it; login + fill:\"auto\" fills the form from the vault; live returns when they press Done.","ask",P_ASKW,NP(P_ASKW),T_ASK_WAIT},
+    {"otp_capture","On a 2FA setup page, store the TOTP seed under a name (from the otpauth link/QR data or the 'enter this key' text). The seed is never returned; use otp_code later.","otp",P_OTPCAP,NP(P_OTPCAP),T_OTP_CAPTURE},
+    {"login_url","Manual sign-in / persistent profile instructions (to collect the person's credentials use ask_human kind login).","login",NULL,0,T_LOGIN_URL},
     {"record","Forward arguments to the merged media module's record command.","record",P_ARGS,NP(P_ARGS),T_FORWARD},
     {"profile","Forward arguments to the merged profile module.","profile",P_ARGS,NP(P_ARGS),T_FORWARD},
     {"slim_cli","Run one slimium argv array in-process. Process-entry and recursive commands are rejected.","",P_CLI,NP(P_CLI),T_CLI},
@@ -355,7 +382,8 @@ static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const
         else if (s->profile) { av_add(av, "--profile"); av_add(av, s->profile); }
         if (put_num(av, args, "port", "--port") || put_str(av, args, "userDataDir", "--user-data-dir") ||
             put_flag(av, args, "headful", "--headful") || put_str(av, args, "window", "--window") ||
-            put_flag(av, args, "noGovernor", "--no-gov") || put_str(av, args, "engine", "--engine")) return -1;
+            put_flag(av, args, "noGovernor", "--no-gov") || put_str(av, args, "engine", "--engine") ||
+            put_flag(av, args, "xvfb", "--xvfb")) return -1;
         break;
     case T_TABS:
         if (put_flag(av, args, "gc", "--gc") || put_flag(av, args, "stats", "--stats") ||
@@ -582,6 +610,54 @@ static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const
             put_num(av, args, "delay_ms", "--delay-ms") || put_common(av, args)) return -1;
         break;
     }
+    case T_SERP: {
+        if (put_str(av, args, "query", NULL)) return -1;
+        jv g; if (member(args, "geo", J_ARR, &g)) return -1;
+        if (g.t == J_ARR) { size_t pos = 0; jv one;
+            while (json_next(g, &pos, NULL, &one)) { if (one.t != J_STR) return slim_seterr("geo must be strings"); av_add(av, "--geo"); av_add_owned(av, json_str(one)); } }
+        if (put_str(av, args, "hl", "--hl") || put_str(av, args, "gl", "--gl") || put_num(av, args, "num", "--num") ||
+            put_flag(av, args, "compare", "--compare")) return -1;
+        break;
+    }
+    case T_VAULT_STATUS: av_add(av, "status"); break;
+    case T_VAULT_FILL:
+        av_add(av, "fill");
+        if (put_str(av, args, "domain", NULL) || put_str(av, args, "user", "--user") || put_flag(av, args, "submit", "--submit") ||
+            put_common(av, args)) return -1;
+        break;
+    case T_VAULT_BASIC:
+        av_add(av, "basic-auth");
+        if (put_str(av, args, "url", NULL) || put_str(av, args, "user", "--user") || put_common(av, args)) return -1;
+        break;
+    case T_VAULT_SESSION: {
+        static const char *const acts[] = {"save","load","list",NULL};
+        if (allowed(args, "action", acts)) return -1;
+        av_add(av, "session");
+        if (put_str(av, args, "action", NULL)) return -1;
+        char *a = json_get_str(args, "action"); int needd = a && !strcmp(a, "load"); free(a);
+        if (needd && !json_get(args, "domain", NULL)) return slim_seterr("load needs 'domain'");
+        if (put_str(av, args, "domain", NULL) || put_common(av, args)) return -1;
+        break;
+    }
+    case T_ASK: {
+        static const char *const kinds[] = {"login","otp","live",NULL};
+        if (allowed(args, "kind", kinds) || put_str(av, args, "kind", NULL)) return -1;
+        char *k = json_get_str(args, "kind"); int live = k && !strcmp(k, "live"); free(k);
+        if (!live && !json_get(args, "domain", NULL)) return slim_seterr("login and otp need 'domain'");
+        if ((!live && put_str(av, args, "domain", NULL)) || put_str(av, args, "reason", "--reason") ||
+            put_num(av, args, "ttl_s", "--ttl") || put_common(av, args)) return -1;
+        break;
+    }
+    case T_ASK_WAIT:
+        av_add(av, "wait");
+        if (put_str(av, args, "id", NULL) || put_num(av, args, "timeout_s", "--timeout-s") || put_str(av, args, "fill", "--fill") ||
+            put_flag(av, args, "submit", "--submit") || put_common(av, args)) return -1;
+        break;
+    case T_OTP_CAPTURE:
+        av_add(av, "capture");
+        if (put_str(av, args, "name", NULL) || put_str(av, args, "issuer", "--issuer") || put_str(av, args, "account", "--account") ||
+            put_common(av, args)) return -1;
+        break;
     case T_OTP:
         av_add(av, "code");
         if (put_str(av, args, "name", NULL)) return -1;

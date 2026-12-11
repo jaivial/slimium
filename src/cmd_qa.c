@@ -1512,8 +1512,11 @@ static int cmd_serp(ctx_t *c, int argc, char **argv) {
 static int cmd_login(ctx_t *c, int argc, char **argv) {
     if (opt_done(c, &argc, argv) || argc) return usage_err(c, "login");
     out_s(c, "mode", "direct");
-    out_s(c, "hint", "Use `slimium type/fill` with credentials, or `slimium start --headful --user NAME` for manual sign-in with a persistent profile.");
-    out_t(c, "Use `slimium type/fill` for credentials, or `slimium start --headful --user NAME` for interactive sign-in.");
+    out_s(c, "hint", "Stored credentials: `slimium vault fill [--submit]` (or vault basic-auth). The person's own credentials: `slimium ask login DOMAIN` gives a link to a form that stores them in the vault; `ask wait ID --fill auto --submit` signs in. Codes: `ask otp DOMAIN` + `ask wait ID --fill SEL`, or `otp code NAME`. A captcha: `ask live`. Persistent profile: `start --xvfb --user NAME`.");
+    out_t(c, "stored credentials: slimium vault fill [--submit] | basic auth: vault basic-auth\n"
+             "the person's credentials: slimium ask login DOMAIN -> link -> ask wait ID --fill auto --submit\n"
+             "one-time code: ask otp DOMAIN -> ask wait ID --fill SEL | TOTP: otp code NAME (otp capture NAME on a 2FA setup page)\n"
+             "captcha / confirm it's you: ask live -> ask wait ID | persistent profile: start --xvfb --user NAME");
     return 0;
 }
 
