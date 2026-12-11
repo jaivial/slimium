@@ -1417,6 +1417,12 @@ static int serp_one(ctx_t *c, const char *query, const char *geo, const char *hl
     sb_reset(&c->oj); sb_reset(&c->ot);
     if (rc) return -1;
     char *resp; jv obj, val;
+    /* EU consent wall on a fresh profile: "Reject all" (stores nothing) and let the results show */
+    if (ctx_eval(c, "(function(){var b=document.getElementById('W0wltc');if(b&&b.offsetParent){b.click();return 1}return 0})()", &resp, &obj) == 0) {
+        int clicked = (int)json_get_num(obj, "value", 0);
+        free(resp);
+        if (clicked) sleep_ms(1500);
+    }
     if (ctx_eval(c, SERP_JS, &resp, &obj) || !json_get(obj, "value", &val)) { free(resp); return slim_seterr("serp: could not read the results page"); }
     jv b;
     if (json_get(val, "blocked", &b) && json_bool(b)) {
