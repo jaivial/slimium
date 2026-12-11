@@ -44,6 +44,7 @@ typedef struct {
     char id[48];
     long long last, hib_at, woke;
     int hib, attached, seen, want, ours;
+    int blank_seen;   /* hibernated and its about:blank seen: a real URL after it is a client restore */
     long long entry;
     long scroll_x, scroll_y;
     char url[512];
@@ -538,6 +539,18 @@ static tabrec *tab_get(gov_t *g, const char *id, int create) {
     return t;
 }
 
+/* We just detached from hibernated tab t. A client that attached while we were attached produced
+ * no attach event (the tab was already "attached", by us); if the tab is still attached now that we
+ * left, someone came for it. */
+static void left_tab(gov_t *g, tabrec *t) {
+    if (!t || !t->hib || keeper_on(g) || hibernate_attached()) return;
+    char q[96], *r = NULL; jv res, at;
+    snprintf(q, sizeof q, "{\"targetId\":\"%s\"}", t->id);
+    if (cdp_call(&g->cdp, NULL, "Target.getTargetInfo", q, 2000, &r, &res) == 0 &&
+        json_get(res, "targetInfo.attached", &at) && json_bool(at)) t->want = 1;
+    free(r);
+}
+
 static void tab_event(gov_t *g, jv m, jv pr) {
     long long t = now_ms();
     if (json_str_eq(m, "Target.targetDestroyed")) {
@@ -560,8 +573,11 @@ static void tab_event(gov_t *g, jv m, jv pr) {
         else if (r->hib && att && !r->attached) r->want = 1;   /* a client came for it */
         r->attached = att;
         if (t >= g->quiet_until) r->last = t;
-        /* someone else navigated/restored it (ignore stale old-URL events during our own attach) */
-        if (r->hib && !r->ours && t >= r->hib_at + 200 && url && strcmp(url, "about:blank")) {
+        /* someone else navigated/restored it. Events arrive in order: a stale old-URL event (from an
+         * attach before the blank navigation) comes before about:blank, a restore after it. This
+         * holds whoever else is attached, unlike "not ours" or a time window. */
+        if (r->hib && url && !strcmp(url, "about:blank")) r->blank_seen = 1;
+        else if (r->hib && r->blank_seen && url && *url) {
             r->hib = 0;
             hib_file(g);
             ev_t e; ev_new(g, &e, "restore"); ev_s(&e, "tab", r->id); ev_s(&e, "by", "client"); ev_i(&e, "ok", 1); ev_end(g, &e);
@@ -689,17 +705,26 @@ static int hibernate_tab(gov_t *g, tabrec *t) {
                 free(sresp);
             }
             if (t->entry >= 0 && cdp_call(&g->cdp, sid, "Page.navigate", "{\"url\":\"about:blank\"}", 5000, NULL, NULL) == 0) {
-                t->hib = 1; t->hib_at = now_ms(); ok = 1;
+                t->hib = 1; t->hib_at = now_ms(); t->blank_seen = 0; ok = 1;
                 clean_field(t->url, sizeof t->url, url);
                 clean_field(t->title, sizeof t->title, title);
-                ev_t e; ev_new(g, &e, "hibernate"); ev_s(&e, "tab", t->id); ev_s(&e, "url", url); ev_end(g, &e);
+                /* list it now, not at the end of the pass: a client that comes for this tab while we
+                 * park the others must find it here to restore it itself (it would read about:blank) */
+                hib_file(g);
             }
         }
-        free(title); free(url); free(resp);
+        free(title); free(resp);
+        if (!ok) { free(url); url = NULL; }
+        resp = url;   /* keep the URL for the event, logged once we are detached */
     }
     cdp_detach(&g->cdp, sid, 2000);
     if (keeper_on(g)) t->ours = 0;
     free(sid);
+    if (ok) {
+        left_tab(g, t);
+        ev_t e; ev_new(g, &e, "hibernate"); ev_s(&e, "tab", t->id); ev_s(&e, "url", resp ? resp : ""); ev_end(g, &e);
+    }
+    free(resp);
     return ok;
 }
 
@@ -777,7 +802,7 @@ static void gc_pass(gov_t *g, slim_gov_pass *r, int clear_cache) {
                     jv a;
                     tr->seen = 1; tr->attached = json_get(t, "attached", &a) && json_bool(a);
                 }
-                if (tr && !tr->hib) tr->ours = 1;
+                if (tr) tr->ours = 1;   /* our own attach is not a client coming for the tab */
                 if (id && cdp_attach(&g->cdp, id, 5000, &sid) == 0) {
                     if (clear_cache && !cleared) {
                         cdp_call(&g->cdp, sid, "Network.clearBrowserCache", NULL, 3000, NULL, NULL);
@@ -787,7 +812,9 @@ static void gc_pass(gov_t *g, slim_gov_pass *r, int clear_cache) {
                     if (cdp_call(&g->cdp, sid, "HeapProfiler.collectGarbage", NULL, 10000, NULL, NULL) == 0 && !(tr && tr->hib))
                         r->tabs_gc++;
                     cdp_detach(&g->cdp, sid, 2000);
-                }
+                    if (tr && keeper_on(g)) tr->ours = 0;
+                    left_tab(g, tr);
+                } else if (tr) tr->ours = 0;
                 free(sid); free(id);
             }
         free(resp);
