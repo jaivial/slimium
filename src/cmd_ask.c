@@ -154,7 +154,7 @@ static char *form_get(const char *body, const char *key) {
             const char *v = p + kl + 1; char *o = xmalloc((size_t)(e - v) + 1); size_t n = 0;
             for (; v < e; v++) {
                 if (*v == '+') o[n++] = ' ';
-                else if (*v == '%' && v + 2 < e + 0 + 1 && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2])) {
+                else if (*v == '%' && v + 2 < e && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2])) {
                     unsigned x; sscanf(v + 1, "%2x", &x); o[n++] = (char)x; v += 2;
                 } else o[n++] = *v;
             }
@@ -269,6 +269,7 @@ static void live_input(ctx_t *c, const char *body, size_t n, int *done) {
 /* `ask serve ID`: the background server. Writes its URL into the record, then serves. */
 static int ask_serve(ctx_t *c, int argc, char **argv) {
     if (argc != 1) return usage_err(c, "ask serve ID (internal)");
+    signal(SIGPIPE, SIG_IGN);   /* a viewer that drops a frame request must not kill the server */
     ask_req r;
     if (req_load(argv[0], &r)) return -1;
     const char *bind_s = getenv("SLIM_ASK_BIND"); if (!bind_s || !*bind_s) bind_s = "127.0.0.1";
@@ -428,6 +429,11 @@ static int ask_new(ctx_t *c, const char *kind, int argc, char **argv) {
     if (strcmp(r.status, "pending")) return slim_seterr("the ask server did not start (status %s)", r.status);
     out_s(c, "id", r.id); out_s(c, "url", r.url); out_s(c, "kind", r.kind); out_s(c, "domain", r.domain); out_i(c, "expires_in", ttl);
     out_t(c, "send this link to the person: %s\nthen run: slimium ask wait %s", r.url, r.id);
+    const char *eb = bind_s ? bind_s : getenv("SLIM_ASK_BIND");
+    if (eb && *eb && strcmp(eb, "127.0.0.1") && strncmp(r.url, "https://", 8)) {
+        out_s(c, "warning", "plain HTTP off this machine: use it only on a trusted network (LAN/tailnet) or behind TLS via SLIM_ASK_PUBLIC_URL");
+        out_t(c, "\nwarning: plain HTTP off this machine; use a trusted network (LAN/tailnet) or TLS via SLIM_ASK_PUBLIC_URL");
+    }
     return 0;
 }
 
