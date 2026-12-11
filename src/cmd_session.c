@@ -378,41 +378,60 @@ static void xvfb_stop(const char *session) {
     unlink(p);
 }
 /* Start Xvfb on the first free display >= 100; sets DISPLAY for the engine. 0 ok. */
+/* pid in /tmp/.X<n>-lock (Xvfb writes it once it owns the display), or -1 */
+static int xvfb_lock_pid(int num) {
+    char p[64], *d; size_t n;
+    snprintf(p, sizeof p, "/tmp/.X%d-lock", num);
+    if (read_file(p, &d, &n, 64)) return -1;
+    int pid = atoi(d);
+    free(d);
+    return pid > 0 ? pid : -1;
+}
 static int xvfb_start(const char *session, int w, int h, char *disp, size_t dn) {
     char *bin = find_in_path("Xvfb");
     if (!bin) return slim_seterr("--xvfb needs Xvfb (dnf install xorg-x11-server-Xvfb)");
-    int num = -1;
-    for (int i = 100; i < 200 && num < 0; i++) {
-        char a[64], b[64];
-        snprintf(a, sizeof a, "/tmp/.X11-unix/X%d", i); snprintf(b, sizeof b, "/tmp/.X%d-lock", i);
-        if (access(a, F_OK) && access(b, F_OK)) num = i;
-    }
-    if (num < 0) { free(bin); return slim_seterr("no free X display in :100-:199"); }
-    snprintf(disp, dn, ":%d", num);
     char screen[48]; snprintf(screen, sizeof screen, "%dx%dx24", w, h);
-    pid_t pid = fork();
-    if (pid < 0) { free(bin); return slim_seterr("fork: %s", strerror(errno)); }
-    if (pid == 0) {
-        setsid();
-        int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-        closefrom(3);
-        char *av[] = {bin, disp, "-screen", "0", screen, "-nolisten", "tcp", "-dpi", "96", NULL};
-        execv(bin, av);
-        _exit(127);
+    /* Two starts at once can pick the same free number: the loser's Xvfb exits on the lock while
+     * the winner's socket is there. A display is ours only when its lock holds our Xvfb's pid. */
+    for (int num = 100; num < 200; num++) {
+        char a[64], b[64];
+        snprintf(a, sizeof a, "/tmp/.X11-unix/X%d", num); snprintf(b, sizeof b, "/tmp/.X%d-lock", num);
+        if (!access(a, F_OK) || !access(b, F_OK)) continue;
+        snprintf(disp, dn, ":%d", num);
+        pid_t pid = fork();
+        if (pid < 0) { free(bin); return slim_seterr("fork: %s", strerror(errno)); }
+        if (pid == 0) {
+            setsid();
+            int nul = open("/dev/null", O_RDWR);
+            if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+            closefrom(3);
+            char *av[] = {bin, disp, "-screen", "0", screen, "-nolisten", "tcp", "-dpi", "96", NULL};
+            execv(bin, av);
+            _exit(127);
+        }
+        int mine = 0, gone = 0;
+        for (int i = 0; i < 100 && !mine && !gone; i++) {
+            int st;
+            if (waitpid(pid, &st, WNOHANG) == pid) gone = 1;   /* lost the race (or failed) */
+            else if (!access(a, F_OK) && xvfb_lock_pid(num) == (int)pid) mine = 1;
+            else sleep_ms(50);
+        }
+        if (!mine) {
+            if (!gone) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); }
+            continue;   /* try the next display */
+        }
+        free(bin);
+        char p[4096];
+        if (state_path(session, ".xvfb", p, sizeof p) == 0) {
+            int k = snprintf(b, sizeof b, "%d %s\n", (int)pid, disp);
+            write_file(p, b, (size_t)k, 1);
+        }
+        setenv("DISPLAY", disp, 1);
+        unsetenv("WAYLAND_DISPLAY");
+        return 0;
     }
     free(bin);
-    char sock[64]; snprintf(sock, sizeof sock, "/tmp/.X11-unix/X%d", num);
-    for (int i = 0; i < 100 && access(sock, F_OK); i++) sleep_ms(50);
-    if (access(sock, F_OK)) { kill(pid, SIGKILL); return slim_seterr("Xvfb %s did not come up", disp); }
-    char p[4096], b[64];
-    if (state_path(session, ".xvfb", p, sizeof p) == 0) {
-        int k = snprintf(b, sizeof b, "%d %s\n", (int)pid, disp);
-        write_file(p, b, (size_t)k, 1);
-    }
-    setenv("DISPLAY", disp, 1);
-    unsetenv("WAYLAND_DISPLAY");
-    return 0;
+    return slim_seterr("no X display in :100-:199 could be started");
 }
 
 /* ---- commands ---- */
