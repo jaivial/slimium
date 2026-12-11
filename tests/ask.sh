@@ -23,6 +23,7 @@ def png(scale=6):   # stdlib-only PNG (8-bit grey)
 PNG = png()
 SVG = qrcode.make(QURI, image_factory=qrcode.image.svg.SvgPathImage, box_size=10).to_string().decode()
 SVG = SVG[SVG.index('<svg'):]
+RECTS = (lambda M: f'<svg viewBox="0 0 {len(M)} {len(M)}" width="220" height="220" shape-rendering="crispEdges">' + ''.join(f'<rect x="{c}" y="{r}" width="1" height="1"/>' for r, row in enumerate(M) for c, v in enumerate(row) if v) + '</svg>')((lambda q: (q.add_data(QURI), q.make(fit=True), q.get_matrix())[2])(qrcode.QRCode(border=2)))
 q = qrcode.QRCode(border=4); q.add_data(QURI); q.make(fit=True); MAT = json.dumps([[1 if v else 0 for v in r] for r in q.get_matrix()])
 PAGES = {
  '/login': b"<!doctype html><title>Login</title><form method=post action=/login><input name=email type=email><input name=pw type=password><button>Go</button></form>",
@@ -34,6 +35,7 @@ PAGES = {
  '/qr-png': b"<!doctype html><title>QR</title><p>Scan with your authenticator</p><img class=qr src='data:image/png;base64," + base64.b64encode(PNG) + b"' width=200 height=200>",
  '/qr-xo': ("<!doctype html><title>QR</title><img alt='2fa qr' src='http://localhost:%d/qr.png' width=220 height=220>" % port).encode(),
  '/qr-canvas': ("<!doctype html><title>QR</title><canvas id=c width=300 height=300></canvas><script>var m=" + MAT + ",x=document.getElementById('c').getContext('2d'),s=300/m.length;x.fillStyle='#fff';x.fillRect(0,0,300,300);x.fillStyle='#111';m.forEach(function(r,i){r.forEach(function(v,j){if(v)x.fillRect(Math.floor(j*s),Math.floor(i*s),Math.ceil(s),Math.ceil(s))})})</script>").encode(),
+ '/qr-svgrect': ("<!doctype html><title>QR</title><p>Scan it</p>" + RECTS).encode(),
  '/qr-svg': ("<!doctype html><title>QR</title><div style='width:240px;height:240px'>" + SVG.replace('<svg', '<svg width=240 height=240', 1) + "</div>").encode(),
 }
 class H(http.server.BaseHTTPRequestHandler):
@@ -120,7 +122,7 @@ ck capture-none-fails "! $S --session at otp capture nada >/dev/null 2>&1"
 
 ck mcp-ask "python3 tests/mcp_ask.py $S | tee $T/mcp.txt | grep -c True | grep -qx 5" "\$(cat $T/mcp.txt)"
 want=$(python3 -c "import hmac,hashlib,struct,time,base64;k=base64.b32decode('KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ'+'='*((8-len('KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ')%8)%8));h=hmac.new(k,struct.pack('>Q',int(time.time())//30),hashlib.sha1).digest();o=h[-1]&15;print('%06d'%((struct.unpack('>I',h[o:o+4])[0]&0x7fffffff)%1000000))")
-for pg in qr-png qr-xo qr-canvas qr-svg; do
+for pg in qr-png qr-xo qr-canvas qr-svg qr-svgrect; do
   $S --session at nav http://127.0.0.1:$HPORT/$pg >/dev/null; sleep 0.3
   src=$($S --session at --json otp capture q$pg 2>&1 | tee -a $OUT | python3 -c "import json,sys;print(json.load(sys.stdin).get('source',''))" 2>/dev/null)
   ck "qr-pixels-$pg" "[ \"$src\" = qr ] && [ \"\$($S otp code q$pg)\" = $want ]" "source=$src"
