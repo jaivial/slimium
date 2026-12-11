@@ -15,7 +15,7 @@ PBKDF2-SHA256, ChaCha20-Poly1305 per RFC 8439) and checks itself with the RFC ve
 | `session save [DOMAIN]` / `load DOMAIN` / `list` / `rm` | cookies of the domain + localStorage of the origin, encrypted |
 | `import < JSON` | bulk import (used by the cu migration) |
 
-Env: `SLIM_VAULT_FILE`, `SLIM_VAULT_KEYCACHE`, `SLIM_VAULT_PASSWORD` (non-interactive unlock).
+Env: `SLIM_VAULT_FILE`, `SLIM_VAULT_KEYCACHE`, `SLIM_VAULT_PASSWORD` (non-interactive unlock). The derived key is cached in the state dir, which is tmpfs unless `SLIM_STATE_DIR` points elsewhere.
 
 ### Moving from cu
 
