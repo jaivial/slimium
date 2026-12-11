@@ -232,6 +232,34 @@ Measured with `tests/cu/variants.sh` (full suite + one RAM run per variant;
   the V8 contexts cu evaluates in). `HeapProfiler.collectGarbage` and
   `Memory.simulatePressureNotification` are safe.
 
+## The lean engine and the lean profile (2026-12-10)
+
+`cu-slim` runs cu on `slimium-chrome`, so it inherits both without any environment variable:
+
+- **A headless-shell engine** (see [LEAN.md](LEAN.md)). The same 12-tab cu flow, measured with
+  `tests/cu/ram-cu.sh`: 463 MB isolated footprint / 455 MB PSS before the memory governor with
+  the old default, **322 / 317** with the lean one. After a governor pass both settle at
+  ~220 MB, because a pass evicts the same code pages and cu keeps its tabs attached, so
+  nothing is parked.
+- **The lean flag profile** (`balanced` now includes the raster/cache limits, the V8 memory
+  reducer and the code-flush features). Two of cu's `FastTest` flags are dropped with a
+  profile: `--disable-renderer-backgrounding` and `--disable-backgrounding-occluded-windows`
+  keep background tabs at foreground priority, which blocks the purges the profile relies on
+  (`SLIM_KEEP_BG_FLAGS=1` restores them).
+
+On cu's side:
+
+- `CU_LEAN=1` applies the same process model and caches when cu runs a stock Chromium instead
+  of slimium (`src/policy.rs`, `LEAN_ARGS`/`LEAN_ENABLE`/`LEAN_DISABLE`). `cu-slim` exports it.
+- `CU_PREFER_SLIMIUM=1` makes cu pick `slimium-chrome` (and so the lean engine) when it is
+  installed, without `CU_BROWSER`.
+- `cu tabs` reports a tab the governor parked with its real URL and title and
+  `"hibernated":true`, and any command on it restores it first (`src/hibernate.rs`): the
+  governor parks idle background tabs as `about:blank` and lists them in
+  `<profile>/.slimium-hibernated`, which cu reads before it sends a command. Opt in with
+  `SLIM_GOV_HIBERNATE=N` (and `SLIM_GOV_HIBERNATE_ATTACHED=1` for tabs cu holds attached).
+- `cu status --detail` answers `"engine":"slimium-headless-shell"` when the engine is the shell.
+
 ## Files
 
 - `tests/cu/cu-slim` launcher (installed as `~/.local/bin/cu-slim`)

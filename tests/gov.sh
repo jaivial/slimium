@@ -62,6 +62,12 @@ n0=$(pgrep -fc '^slimium gov ')
 SLIM_GOV_LOG=$ST/w.log "$WRAP" --headless=new --remote-debugging-port="$PW" --user-data-dir="$ST/udd-w" --no-first-run about:blank >"$ST/w.out" 2>/dev/null &
 WPID=$!
 for i in $(seq 1 100); do "$BIN" --port "$PW" status >/dev/null 2>&1 && break; sleep 0.1; done
+# The wrapper execs its engine through systemd-run, so its /proc/PID/exe is briefly
+# systemd-run (or slimium) before the engine takes the pid: wait for the exec, or this
+# reads a different process than the one the test means.
+for i in $(seq 1 100); do
+    case $(readlink /proc/"$WPID"/exe 2>/dev/null) in */systemd-run|*/slimium|*/slimium-chrome|'') sleep 0.1;; *) break;; esac
+done
 EA=$(readlink /proc/"$P"/exe) EW=$(readlink /proc/"$WPID"/exe)
 ok engine-copy "case \$EA in */slimium/engines/*) true;; *) false;; esac" "session engine $EA"
 # ...one copy each, in different slots. The entry of a copy may be a launcher script (google-chrome)

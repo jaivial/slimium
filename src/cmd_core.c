@@ -2,12 +2,15 @@
 #include "cmd.h"
 #include "hold.h"
 #include "interact.h"
+#include "qa.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 int usage_err(ctx_t *c, const char *fmt, ...) {
     char tmp[400];
@@ -83,10 +86,126 @@ void out_t(ctx_t *c, const char *fmt, ...) {
 }
 
 /* ---- connection ---- */
+
+/* Per-agent current tab (SLIM_AGENT=NAME, or `auto` = the nearest ancestor that is not a
+ * shell, like cu's sessions). Each agent keeps its own current tab in
+ * <state>/<session>.agent-<id> ("<targetId> <pid> <starttime>"), and its first command opens a
+ * tab of its own, so parallel agents on one browser never drive each other's page. */
+static unsigned long long pid_start(int pid) {
+    char p[64], b[1024];
+    snprintf(p, sizeof p, "/proc/%d/stat", pid);
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
+    char *r = strrchr(b, ')');
+    if (!r) return 0;
+    unsigned long long v = 0; int field = 2;
+    for (char *s = r + 1; *s && field < 22; s++) if (*s == ' ') { field++; if (field == 22) v = strtoull(s + 1, NULL, 10); }
+    return v;
+}
+static int ppid_of_pid(int pid, char *comm, size_t cn) {
+    char p[64], b[1024];
+    snprintf(p, sizeof p, "/proc/%d/stat", pid);
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
+    char *l = strchr(b, '('), *r = strrchr(b, ')');
+    if (!l || !r) return 0;
+    size_t k = (size_t)(r - l - 1); if (k >= cn) k = cn - 1;
+    memcpy(comm, l + 1, k); comm[k] = 0;
+    return atoi(r + 4);
+}
+static int agent_owner(void) {
+    static const char *const shells[] = {"sh", "bash", "zsh", "dash", "fish", "timeout", "env", "xargs", "cgrun", "systemd-run", NULL};
+    char comm[64];
+    int pid = getppid();
+    for (int depth = 0; pid > 1 && depth < 16; depth++) {
+        int pp = ppid_of_pid(pid, comm, sizeof comm);
+        int shell = 0;
+        for (int i = 0; shells[i]; i++) if (!strcmp(comm, shells[i])) shell = 1;
+        if (!shell) return pid;
+        pid = pp;
+    }
+    return getppid();
+}
+/* Agent id for this process, or NULL when per-agent tabs are off. Static storage. */
+static const char *agent_id(int *owner) {
+    static char id[80]; static int done, own;
+    if (!done) {
+        done = 1;
+        const char *e = getenv("SLIM_AGENT");
+        if (e && *e && strcmp(e, "0") && strcmp(e, "off")) {
+            if (!strcmp(e, "auto")) {
+                own = agent_owner();
+                snprintf(id, sizeof id, "p%d-%llu", own, pid_start(own));
+            } else {
+                size_t k = 0;
+                for (; *e && k + 1 < sizeof id; e++) id[k++] = (isalnum((unsigned char)*e) || *e == '-' || *e == '_') ? *e : '_';
+                id[k] = 0;
+                own = 0;
+            }
+        }
+    }
+    if (owner) *owner = own;
+    return id[0] ? id : NULL;
+}
+static int agent_path(ctx_t *c, char *p, size_t n) {
+    const char *a = agent_id(NULL);
+    if (!a || c->port) return -1;
+    char ext[100]; snprintf(ext, sizeof ext, ".agent-%s", a);
+    return state_path(c->session, ext, p, (unsigned)n);
+}
+int ctx_agent_active(ctx_t *c) { return !c->port && agent_id(NULL) != NULL; }
+/* Replace st.target with this agent's own tab (NULL when it has none yet). */
+static void agent_overlay(ctx_t *c) {
+    char p[4096], *d; size_t n;
+    if (agent_path(c, p, sizeof p)) return;
+    state_set(&c->st.target, NULL);
+    if (read_file(p, &d, &n, 4096)) return;
+    char tid[64] = "";
+    if (sscanf(d, "%63s", tid) == 1 && tid[0]) state_set(&c->st.target, tid);
+    free(d);
+}
+static int agent_save(ctx_t *c, const char *tid) {
+    char p[4096], b[160];
+    if (agent_path(c, p, sizeof p)) return -1;
+    int own = 0; agent_id(&own);
+    int k = snprintf(b, sizeof b, "%s %d %llu\n", tid, own, own ? pid_start(own) : 0ULL);
+    return write_file(p, b, (size_t)k, 1);
+}
+/* Close the tabs of agents whose process is gone; returns how many. */
+int ctx_agent_gc(ctx_t *c) {
+    char dir[3072];
+    if (c->port || state_dir(dir, sizeof dir)) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    char pre[128]; snprintf(pre, sizeof pre, "%s.agent-", c->session);
+    size_t pl = strlen(pre);
+    struct dirent *de; int closed = 0;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, pre, pl)) continue;
+        char p[4096], *b; size_t n;
+        if (snprintf(p, sizeof p, "%s/%s", dir, de->d_name) >= (int)sizeof p || read_file(p, &b, &n, 4096)) continue;
+        char tid[64] = ""; int pid = 0; unsigned long long st = 0;
+        int got = sscanf(b, "%63s %d %llu", tid, &pid, &st);
+        free(b);
+        if (got < 3 || pid <= 0) continue;          /* named agents live until removed */
+        if (pid_start(pid) == st && st) continue;    /* still running */
+        if (tid[0] && ctx_browser(c) == 0) {
+            char q[128]; snprintf(q, sizeof q, "{\"targetId\":\"%s\"}", tid);
+            if (cdp_call(&c->cdp, NULL, "Target.closeTarget", q, 5000, NULL, NULL) == 0) closed++;
+        }
+        unlink(p);
+    }
+    closedir(d);
+    return closed;
+}
+
 int ctx_state(ctx_t *c) {
     if (c->port || c->have_st) return 0;
     if (state_load(c->session, &c->st)) return -1;
     c->have_st = 1;
+    if (ctx_agent_active(c)) agent_overlay(c);
     return 0;
 }
 
@@ -97,6 +216,7 @@ int ctx_state_reload(ctx_t *c) {
     if (state_load(c->session, &f)) return -1;
     state_free(&c->st);
     c->st = f;
+    if (ctx_agent_active(c)) agent_overlay(c);
     return 0;
 }
 
@@ -123,11 +243,26 @@ static int ctx_hook(void *ud) {
     return 0;
 }
 
+
+/* Save the session state. With a per-agent tab overlaid on st.target, the file keeps the
+ * session's own current tab: an agent never moves the default tab of the session. */
+int ctx_save_state(ctx_t *c) {
+    if (!ctx_agent_active(c)) return state_save(&c->st);
+    slim_state disk;
+    char *mine = c->st.target ? xstrdup(c->st.target) : NULL;
+    if (state_load(c->session, &disk) == 0) { state_set(&c->st.target, disk.target); state_free(&disk); }
+    else state_set(&c->st.target, NULL);
+    int r = state_save(&c->st);
+    state_set(&c->st.target, mine);
+    free(mine);
+    return r;
+}
+
 static void st_save_ws(ctx_t *c, const char *url) {
     slim_state f;
-    if (state_load(c->session, &f) == 0) { state_free(&c->st); c->st = f; }
+    if (state_load(c->session, &f) == 0) { state_free(&c->st); c->st = f; if (ctx_agent_active(c)) agent_overlay(c); }
     state_set(&c->st.ws, url);
-    state_save(&c->st);
+    ctx_save_state(c);
 }
 
 int ctx_browser(ctx_t *c) {
@@ -175,11 +310,15 @@ void ctx_disconnect(ctx_t *c) {
 }
 
 int ctx_set_target(ctx_t *c, const char *tid) {
+    if (ctx_agent_active(c) && c->have_st) {
+        state_set(&c->st.target, tid);
+        return agent_save(c, tid);
+    }
     if (c->have_st && (!c->st.target || strcmp(c->st.target, tid))) {
         slim_state f;   /* merge: another process may have changed emulation meanwhile */
         if (state_load(c->session, &f) == 0) { state_free(&c->st); c->st = f; }
         state_set(&c->st.target, tid);
-        return state_save(&c->st);
+        return ctx_save_state(c);
     }
     return 0;
 }
@@ -212,7 +351,13 @@ int ctx_resolve_target(ctx_t *c, const char *prefix, char **tid) {
         else free(id);
     }
     free(resp);
-    if (n == 0) { free(found); return slim_seterr("no tab with id '%s'", prefix); }
+    if (n == 0) {
+        free(found);
+        int w = qa_wake_if_suspended(c, prefix, &found);
+        if (w < 0) return -1;
+        if (w > 0) { *tid = found; return 0; }
+        return slim_seterr("no tab with id '%s'", prefix);
+    }
     if (n > 1) { free(found); return slim_seterr("tab id prefix '%s' is ambiguous", prefix); }
     *tid = found;
     return 0;
@@ -276,7 +421,7 @@ static int apply_emulation(ctx_t *c) {
 int emu_commit(ctx_t *c) {
     if (c->have_st) {
         c->st.gen++;
-        if (state_save(&c->st)) return -1;
+        if (ctx_save_state(c)) return -1;
         int r = hold_ready(c);
         if (r <= 0) return r;
     }
@@ -288,44 +433,105 @@ int ctx_page(ctx_t *c) {
     if (c->sid) return 0;
     if (ctx_browser(c)) return -1;
     char *want = NULL;
-    if (c->tab) { if (ctx_resolve_target(c, c->tab, &want)) return -1; }
-    else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
-    if (want && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
-        if (c->tab) { free(want); return -1; }
-        free(want); want = NULL; /* stale current tab: fall back */
-    }
-    if (!want) {
-        char *resp; jv arr, t; size_t pos = 0;
-        if (ctx_targets(c, &resp, &arr)) return -1;
-        while (json_next(arr, &pos, NULL, &t)) if (is_page(t)) { want = json_get_str(t, "targetId"); break; }
-        free(resp);
+    if (c->new_tab || c->context) {
+        char *bctx = NULL;
+        if (c->context && qa_context_resolve(c, c->context, 1, &bctx)) return -1;
+        if (!c->new_tab && bctx) {
+            /* Reuse existing tab in named context if one exists */
+            char *resp; jv arr, t; size_t pos = 0;
+            if (ctx_targets(c, &resp, &arr) == 0) {
+                while (json_next(arr, &pos, NULL, &t)) {
+                    if (!is_page(t)) continue;
+                    char *bc = json_get_str(t, "browserContextId");
+                    if (bc && !strcmp(bc, bctx)) { want = json_get_str(t, "targetId"); free(bc); break; }
+                    free(bc);
+                }
+                free(resp);
+            }
+        }
         if (!want) {
-            jv res;
-            if (cdp_call(&c->cdp, NULL, "Target.createTarget", "{\"url\":\"about:blank\"}", c->timeout, &resp, &res)) return -1;
+            sbuf p = {0};
+            sb_puts(&p, "{\"url\":\"about:blank\"");
+            if (bctx) { sb_puts(&p, ",\"browserContextId\":"); sb_jstrz(&p, bctx); }
+            sb_putc(&p, '}');
+            char *resp; jv res;
+            int r = cdp_call(&c->cdp, NULL, "Target.createTarget", p.p, c->timeout, &resp, &res);
+            sb_free(&p); free(bctx);
+            if (r) return -1;
             want = json_get_str(res, "targetId");
             free(resp);
             if (!want) return slim_seterr("could not create a tab");
-        }
+        } else free(bctx);
+        c->new_tab = 0;
         if (cdp_attach(&c->cdp, want, c->timeout, &c->sid)) { free(want); return -1; }
+    } else {
+        /* A new agent, or one whose tab is gone, gets a fresh tab of its own instead of
+         * whatever page the browser lists first (another agent's). */
+        int agent = ctx_agent_active(c) && !c->tab;
+        if (c->tab) { if (ctx_resolve_target(c, c->tab, &want)) return -1; }
+        else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
+        if (want && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
+            if (c->tab) { free(want); return -1; }
+            free(want); want = NULL; /* stale current tab: fall back */
+        }
+        if (!want) {
+            char *resp; jv arr, t; size_t pos = 0;
+            if (!agent) {
+                if (ctx_targets(c, &resp, &arr)) return -1;
+                while (json_next(arr, &pos, NULL, &t)) if (is_page(t)) { want = json_get_str(t, "targetId"); break; }
+                free(resp);
+            }
+            if (!want) {
+                jv res;
+                if (cdp_call(&c->cdp, NULL, "Target.createTarget", "{\"url\":\"about:blank\"}", c->timeout, &resp, &res)) return -1;
+                want = json_get_str(res, "targetId");
+                free(resp);
+                if (!want) return slim_seterr("could not create a tab");
+            }
+            if (cdp_attach(&c->cdp, want, c->timeout, &c->sid)) { free(want); return -1; }
+        }
     }
     c->tid = want;
-    if (!c->tab) ctx_set_target(c, want);
+    if (!c->tab && !c->context) ctx_set_target(c, want);
     if (apply_emulation(c)) return -1;
-    if (c->hold_pid && c->st.udd) {   /* tab hibernated by the governor: bring it back (see gov.c) */
+    /* A tab hibernated by the governor: bring it back synchronously, before the command reads
+     * the page (zero race, no "first command sees about:blank"). */
+    if (c->have_st && c->st.udd) {
         char p[4096], *h; size_t n;
         snprintf(p, sizeof p, "%s/.slimium-hibernated", c->st.udd);
         if (read_file(p, &h, &n, 1 << 20) == 0) {
             size_t tl = strlen(c->tid);
-            for (char *l = h; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
-                if (strncmp(l, c->tid, tl) || l[tl] != ' ') continue;
-                char q[64]; snprintf(q, sizeof q, "{\"entryId\":%lld}", atoll(l + tl + 1));
-                if (ctx_enable(c, "Page") == 0) {
-                    cdp_flush(&c->cdp, c->sid, "Page.loadEventFired");
-                    if (cdp_call(&c->cdp, c->sid, "Page.navigateToHistoryEntry", q, 5000, NULL, NULL) == 0)
-                        ctx_wait_load(c, "Page.loadEventFired", c->timeout < 10000 ? c->timeout : 10000);
+            sbuf keep = {0};
+            int restored = 0;
+            for (char *l = h; l && *l;) {
+                char *nl = strchr(l, '\n');
+                size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+                if (!restored && ll > tl && !strncmp(l, c->tid, tl) && l[tl] == ' ') {
+                    long long eid = -1; long sx = 0, sy = 0;
+                    sscanf(l + tl + 1, "%lld %ld %ld", &eid, &sx, &sy);
+                    if (eid >= 0 && ctx_enable(c, "Page") == 0) {
+                        char q[64]; snprintf(q, sizeof q, "{\"entryId\":%lld}", eid);
+                        cdp_flush(&c->cdp, c->sid, "Page.loadEventFired");
+                        if (cdp_call(&c->cdp, c->sid, "Page.navigateToHistoryEntry", q, 5000, NULL, NULL) == 0) {
+                            ctx_wait_load(c, "Page.loadEventFired", c->timeout < 10000 ? c->timeout : 10000);
+                            if (sx || sy) {
+                                char js[96]; jv tmp;
+                                snprintf(js, sizeof js, "window.scrollTo(%ld,%ld)", sx, sy);
+                                ctx_eval_in(c, c->sid, js, NULL, &tmp);
+                            }
+                        }
+                    }
+                    restored = 1;
+                } else if (ll > 0) {
+                    sb_add(&keep, l, ll);
+                    sb_putc(&keep, '\n');
                 }
-                break;
+                l = nl ? nl + 1 : NULL;
             }
+            if (restored) {
+                if (keep.n) write_file(p, keep.p, keep.n, 1); else unlink(p);
+            }
+            sb_free(&keep);
             free(h);
         }
     }

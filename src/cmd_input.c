@@ -188,9 +188,11 @@ static int focus_el(ctx_t *c, const char *sel, int clear) {
 }
 
 int cmd_type(ctx_t *c, int argc, char **argv) {
+    int submit = opt_flag(&argc, argv, "--submit");
+    int clear = opt_flag(&argc, argv, "--clear");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 2) return usage_err(c, "type SELECTOR TEXT");
-    if (focus_el(c, argv[0], 0)) return -1;
+    if (argc != 2) return usage_err(c, "type SELECTOR TEXT [--clear] [--submit]");
+    if (focus_el(c, argv[0], clear)) return -1;
     const char *s = argv[1];
     long ids[128]; int n = 0;
     size_t chars = 0;
@@ -205,15 +207,18 @@ int cmd_type(ctx_t *c, int argc, char **argv) {
         if (key_pair(c, kd, ch, 0, ids, &n)) return -1;
         if (n >= 120) { if (wait_ids(c, ids, n)) return -1; n = 0; }
     }
+    if (submit && key_pair(c, find_key("Enter"), NULL, 0, ids, &n)) return -1;
     if (wait_ids(c, ids, n)) return -1;
     out_s(c, "selector", argv[0]); out_i(c, "chars", (long long)chars);
+    if (submit) out_b(c, "submitted", 1);
     out_t(c, "typed %zu chars into %s", chars, argv[0]);
     return 0;
 }
 
 int cmd_fill(ctx_t *c, int argc, char **argv) {
+    int submit = opt_flag(&argc, argv, "--submit");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 2) return usage_err(c, "fill SELECTOR TEXT");
+    if (argc != 2) return usage_err(c, "fill SELECTOR TEXT [--submit]");
     if (focus_el(c, argv[0], 1)) return -1;
     if (*argv[1]) {
         sbuf p = {0};
@@ -230,6 +235,11 @@ int cmd_fill(ctx_t *c, int argc, char **argv) {
     if (rc) return -1;
     if (json_get(o, "value", &v)) out_raw(c, "value", v.p, v.n);
     free(r);
+    if (submit) {
+        long ids[4]; int n = 0;
+        if (key_pair(c, find_key("Enter"), NULL, 0, ids, &n) || wait_ids(c, ids, n)) return -1;
+        out_b(c, "submitted", 1);
+    }
     out_s(c, "selector", argv[0]);
     out_t(c, "filled %s", argv[0]);
     return 0;

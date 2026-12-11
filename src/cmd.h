@@ -14,6 +14,8 @@ typedef struct ctx {
     const char *session;
     int port;          /* --port: talk to any CDP browser (stateless) */
     const char *tab;   /* --tab ID (prefix ok) */
+    const char *context; /* --context NAME (named isolated browser context) */
+    int new_tab;       /* --new-tab: open a fresh tab for this command */
     int json, timeout, timeout_set, in_batch;
     /* lazily established */
     slim_state st; int have_st;
@@ -51,6 +53,9 @@ void out_raw(ctx_t *c, const char *k, const char *json, size_t n);
 void out_t(ctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* connection */
+int ctx_agent_active(ctx_t *c); /* SLIM_AGENT: per-agent current tab */
+int ctx_agent_gc(ctx_t *c);
+int ctx_save_state(ctx_t *c);    /* state_save that keeps the session tab under SLIM_AGENT */     /* close tabs of exited agents */
 int ctx_state(ctx_t *c);      /* load session state if in session mode (0 ok) */
 int ctx_browser(ctx_t *c);    /* connect browser websocket */
 int ctx_page(ctx_t *c);       /* attach to current tab */

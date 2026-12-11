@@ -1,7 +1,10 @@
 /* Tabs, navigation, content extraction, screenshots, waits, lifecycle, contexts. */
 #include "cmd.h"
+#include "gov.h"
 #include "hold.h"
 #include "b64.h"
+#include "mem.h"
+#include "qa.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,29 +90,122 @@ static void out_page(ctx_t *c) {
     free(u); free(t);
 }
 
+/* Look up a hibernated tab's saved url/title from <udd>/.slimium-hibernated. 1 if found. */
+static int hib_lookup(ctx_t *c, const char *tid, char *url, size_t ucap, char *title, size_t tcap) {
+    if (!c->have_st || !c->st.udd || !tid) return 0;
+    char p[PATH_MAX], *h = NULL; size_t n = 0;
+    snprintf(p, sizeof p, "%s/.slimium-hibernated", c->st.udd);
+    if (read_file(p, &h, &n, 1u << 20)) return 0;
+    size_t tl = strlen(tid);
+    int hit = 0;
+    for (char *l = h; l && *l;) {
+        char *nl = strchr(l, '\n');
+        size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+        if (ll > tl && !strncmp(l, tid, tl) && l[tl] == ' ') {
+            long long eid = 0; long sx = 0, sy = 0;
+            char rest[1400] = "";
+            if (sscanf(l + tl + 1, "%lld %ld %ld %1399[^\n]", &eid, &sx, &sy, rest) >= 4) {
+                char *tb = strchr(rest, '\t');
+                if (tb) { *tb = 0; snprintf(title, tcap, "%s", tb + 1); } else title[0] = 0;
+                snprintf(url, ucap, "%.*s", (int)(ucap - 1), rest);
+            } else { url[0] = 0; title[0] = 0; }
+            hit = 1; break;
+        }
+        l = nl ? nl + 1 : NULL;
+    }
+    free(h);
+    return hit;
+}
+
 int cmd_tabs(ctx_t *c, int argc, char **argv) {
-    if (no_args(c, argc, argv, "tabs")) return -1;
+    if (argc >= 1 && !strcmp(argv[0], "close")) return cmd_close(c, argc - 1, argv + 1);
+    int stats = opt_flag(&argc, argv, "--stats");
+    int gc = opt_flag(&argc, argv, "--gc");
+    int do_susp = opt_flag(&argc, argv, "--suspend");
+    const char *keeps = opt_val(c, &argc, argv, "--keep");
+    const char *idles = opt_val(c, &argc, argv, "--idle");
+    (void)idles;
+    if (opt_done(c, &argc, argv)) return -1;
+    if (argc) return usage_err(c, "tabs [close ID | --stats | --gc [--keep N] [--suspend]]");
+    if (ctx_state(c)) return -1;
+    if (gc) {
+        int agents_closed = ctx_agent_gc(c);
+        if (agents_closed) out_i(c, "agent_tabs_closed", agents_closed);
+        long keep = 2;
+        if (keeps && (parse_int(keeps, &keep) || keep < 1 || keep > 100)) return usage_err(c, "bad --keep");
+        if (do_susp) {
+            char kb[16]; snprintf(kb, sizeof kb, "%ld", keep);
+            char *sav[4] = {"suspend", "--all-idle", "--keep", kb};
+            if (cli_invoke(c, 4, sav)) return -1;
+        }
+        int pid = c->have_st && c->st.pid > 0 && !c->st.attached ? c->st.pid : find_browser_pid(c->port ? c->port : c->st.port);
+        if (pid > 0) {
+            slim_gov_cfg cfg; slim_gov_defaults(&cfg);
+            cfg.root = pid;
+            cfg.port = c->port ? c->port : c->st.port;
+            cfg.udd = c->have_st ? c->st.udd : NULL;
+            cfg.hibernate = (int)keep;
+            cfg.measure = 1;
+            slim_gov_pass r;
+            if (slim_gov_once(&cfg, &r) == 0) {
+                out_i(c, "hibernated", r.hibernated);
+                out_i(c, "tabs_gc", r.tabs_gc);
+                out_i(c, "iso_before_kb", r.iso_before_kb);
+                out_i(c, "iso_after_kb", r.iso_after_kb);
+                out_i(c, "reclaimed_kb", r.reclaimed_kb);
+                out_t(c, "tabs gc: hibernated=%d gc=%d iso=%.1f->%.1fMB",
+                      r.hibernated, r.tabs_gc, r.iso_before_kb / 1024.0, r.iso_after_kb / 1024.0);
+                return 0;
+            }
+        }
+        return cmd_purge(c, 0, NULL);
+    }
     char *resp; jv arr, t; size_t pos = 0;
-    if (ctx_state(c) || ctx_targets(c, &resp, &arr)) return -1;
+    if (ctx_targets(c, &resp, &arr)) return -1;
     const char *cur = c->tid ? c->tid : c->have_st ? c->st.target : NULL;
-    sb_puts(&c->oj, ",\"tabs\":[");
-    int n = 0;
+    sbuf jlist = {0}, tlist = {0};
+    sb_putc(&jlist, '[');
+    int n = 0, nhib = 0, nlive = 0;
     while (json_next(arr, &pos, NULL, &t)) {
         if (!json_streq_path(t, "type", "page")) continue;
         char *id = json_get_str(t, "targetId"), *u = json_get_str(t, "url"), *ti = json_get_str(t, "title");
         char *bc = json_get_str(t, "browserContextId");
         int is = cur && id && !strcmp(cur, id);
-        if (n++) sb_putc(&c->oj, ',');
-        sb_puts(&c->oj, "{\"id\":"); sb_jstrz(&c->oj, id);
-        sb_puts(&c->oj, ",\"url\":"); sb_jstrz(&c->oj, u);
-        sb_puts(&c->oj, ",\"title\":"); sb_jstrz(&c->oj, ti);
-        sb_puts(&c->oj, ",\"context\":"); sb_jstrz(&c->oj, bc);
-        sb_printf(&c->oj, ",\"current\":%s}", is ? "true" : "false");
-        out_t(c, "%s%c %s\t%s\t%s", n > 1 ? "\n" : "", is ? '*' : ' ', id ? id : "", u ? u : "", ti ? ti : "");
+        char hu[1024] = "", ht[256] = "";
+        int hib = hib_lookup(c, id, hu, sizeof hu, ht, sizeof ht);
+        if (hib) nhib++; else nlive++;
+        const char *du = (hib && hu[0]) ? hu : (u ? u : "");
+        const char *dt = (hib && ht[0]) ? ht : (ti ? ti : "");
+        if (n++) sb_putc(&jlist, ',');
+        sb_puts(&jlist, "{\"id\":"); sb_jstrz(&jlist, id);
+        sb_puts(&jlist, ",\"url\":"); sb_jstrz(&jlist, du);
+        sb_puts(&jlist, ",\"title\":"); sb_jstrz(&jlist, dt);
+        sb_puts(&jlist, ",\"context\":"); sb_jstrz(&jlist, bc);
+        sb_printf(&jlist, ",\"current\":%s", is ? "true" : "false");
+        if (ctx_agent_active(c)) sb_printf(&jlist, ",\"yours\":%s", is ? "true" : "false");
+        if (hib) sb_puts(&jlist, ",\"hibernated\":true");
+        sb_putc(&jlist, '}');
+        sb_printf(&tlist, "%s%c %s%s\t%s\t%s", tlist.n ? "\n" : "", is ? '*' : ' ', id ? id : "",
+                  hib ? " [hib]" : "", du, dt);
         free(id); free(u); free(ti); free(bc);
     }
-    sb_putc(&c->oj, ']');
     free(resp);
+    int nsusp = 0;
+    qa_suspended_list(c, &jlist, &tlist, &nsusp);
+    sb_putc(&jlist, ']');
+    if (stats) {
+        int pid = c->have_st && c->st.pid > 0 && !c->st.attached ? c->st.pid : find_browser_pid(c->port ? c->port : c->st.port);
+        slim_mem m; memset(&m, 0, sizeof m);
+        int hm = pid > 0 && slim_mem_tree(pid, &m) == 0;
+        out_i(c, "open", n); out_i(c, "active", nlive); out_i(c, "hibernated", nhib); out_i(c, "suspended", nsusp);
+        if (hm) { out_i(c, "iso_kb", m.iso_kb); out_i(c, "pss_kb", m.pss_kb); }
+        out_t(c, "tabs: open=%d active=%d hibernated=%d suspended=%d", n, nlive, nhib, nsusp);
+        if (hm) out_t(c, " iso=%.1fMB pss=%.1fMB", m.iso_kb / 1024.0, m.pss_kb / 1024.0);
+    } else {
+        out_raw(c, "tabs", jlist.p, jlist.n);
+        if (tlist.n) sb_add(&c->ot, tlist.p, tlist.n);
+    }
+    sb_free(&jlist); sb_free(&tlist);
     return 0;
 }
 
@@ -179,12 +275,21 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
     }
     free(wsid);
     if (r) { free(tid); return -1; }
+    /* closeTarget answers before the target leaves the list: wait (bounded) so a `tabs` right
+     * after never shows the closed tab */
+    for (long long dl = now_ms() + 2000; now_ms() < dl; sleep_ms(25)) {
+        char *resp; jv arr, it; size_t pos = 0; int still = 0;
+        if (ctx_targets(c, &resp, &arr)) break;
+        while (json_next(arr, &pos, NULL, &it)) { char *id = json_get_str(it, "targetId"); if (id && !strcmp(id, tid)) still = 1; free(id); }
+        free(resp);
+        if (!still) break;
+    }
     if (c->tid && !strcmp(c->tid, tid)) {
         free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL;
         c->page_on = c->net_on = c->rt_on = 0;
         cdp_flush(&c->cdp, "*", NULL);
     }
-    if (c->have_st && c->st.target && !strcmp(c->st.target, tid)) { state_set(&c->st.target, NULL); state_save(&c->st); }
+    if (c->have_st && c->st.target && !strcmp(c->st.target, tid)) { state_set(&c->st.target, NULL); ctx_save_state(c); }
     out_t(c, "closed %s", tid);
     out_s(c, "id", tid);
     free(tid);
@@ -209,8 +314,9 @@ int cmd_switch(ctx_t *c, int argc, char **argv) {
 
 int cmd_nav(ctx_t *c, int argc, char **argv) {
     const char *w = opt_val(c, &argc, argv, "--wait");
+    int snap = opt_flag(&argc, argv, "--snapshot");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 1) return usage_err(c, "nav URL [--wait load|dom|none]");
+    if (argc != 1) return usage_err(c, "nav URL [--wait load|dom|none] [--snapshot]");
     int mode = wait_mode(c, w);
     if (mode < 0) return -1;
     char *u = norm_url(argv[0]);
@@ -218,6 +324,18 @@ int cmd_nav(ctx_t *c, int argc, char **argv) {
     free(u);
     if (r) return -1;
     out_page(c);
+    if (snap) {
+        sbuf oldj = c->oj, oldt = c->ot;
+        memset(&c->oj, 0, sizeof c->oj); memset(&c->ot, 0, sizeof c->ot);
+        char *sav[3] = {"snapshot", "--interactive", NULL};
+        int sr = cli_invoke(c, 2, sav);
+        sbuf sj = c->oj; sb_free(&c->ot);
+        c->oj = oldj; c->ot = oldt;
+        if (!sr && sj.n > 1) {
+            sb_puts(&c->oj, ",\"snapshot\":{"); sb_add(&c->oj, sj.p + 1, sj.n - 1); sb_putc(&c->oj, '}');
+        }
+        sb_free(&sj);
+    }
     return 0;
 }
 
@@ -362,21 +480,48 @@ static int save_b64(ctx_t *c, char *resp, jv res, const char *file) {
 
 int cmd_shot(ctx_t *c, int argc, char **argv) {
     int full = opt_flag(&argc, argv, "--full");
+    int force_png = opt_flag(&argc, argv, "--png");
+    int marks = opt_flag(&argc, argv, "--marks");
     const char *sel = opt_val(c, &argc, argv, "--selector");
+    const char *ref = opt_val(c, &argc, argv, "--ref");
+    const char *ann = opt_val(c, &argc, argv, "--annotate");
     const char *fmt = opt_val(c, &argc, argv, "--format");
     const char *q = opt_val(c, &argc, argv, "--quality");
+    const char *pads = opt_val(c, &argc, argv, "--padding");
+    const char *ws = opt_val(c, &argc, argv, "--width");
+    const char *hs = opt_val(c, &argc, argv, "--height");
+    const char *scs = opt_val(c, &argc, argv, "--scale");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 1) return usage_err(c, "shot FILE [--full] [--selector S] [--format png|jpeg|webp] [--quality N]");
+    if (argc != 1) return usage_err(c, "shot FILE [--full] [--selector S|--ref R] [--padding N] [--width W] [--height H] [--scale S] [--marks] [--annotate all|refs] [--format png|jpeg|webp] [--quality N]");
+    if (ref && !sel) sel = ref;
     const char *file = argv[0];
+    if (force_png && !fmt) fmt = "png";
     if (!fmt) {
         const char *dot = strrchr(file, '.');
         fmt = dot && (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) ? "jpeg" : dot && !strcasecmp(dot, ".webp") ? "webp" : "png";
     }
     if (!strcmp(fmt, "jpg")) fmt = "jpeg";
     if (strcmp(fmt, "png") && strcmp(fmt, "jpeg") && strcmp(fmt, "webp")) return usage_err(c, "bad --format '%s'", fmt);
-    long qv = -1;
+    long qv = -1; double pad = 0, sc = 0; long vw = 0, vh = 0;
     if (q && (parse_int(q, &qv) || qv < 0 || qv > 100)) return usage_err(c, "bad --quality '%s' (0-100)", q);
+    if (pads && (parse_double(pads, &pad) || pad < 0 || pad > 500)) return usage_err(c, "bad --padding");
+    if (ws && (parse_int(ws, &vw) || vw < 1 || vw > 16384)) return usage_err(c, "bad --width");
+    if (hs && (parse_int(hs, &vh) || vh < 1 || vh > 16384)) return usage_err(c, "bad --height");
+    if (scs && (parse_double(scs, &sc) || sc <= 0 || sc > 8)) return usage_err(c, "bad --scale");
     if (ctx_page(c)) return -1;
+    /* Optional temporary viewport/scale shaping (restored after capture) */
+    int shaped = vw > 0 || vh > 0 || sc > 0;
+    if (shaped) {
+        long tw = vw > 0 ? vw : (c->have_st && c->st.vp_w > 0 ? c->st.vp_w : 1280);
+        long th = vh > 0 ? vh : (c->have_st && c->st.vp_h > 0 ? c->st.vp_h : 800);
+        double tsc = sc > 0 ? sc : (c->have_st && c->st.vp_scale > 0 ? c->st.vp_scale : 1.0);
+        char mp[160];
+        snprintf(mp, sizeof mp, "{\"width\":%ld,\"height\":%ld,\"deviceScaleFactor\":%g,\"mobile\":false}", tw, th, tsc);
+        cdp_call(&c->cdp, c->sid, "Emulation.setDeviceMetricsOverride", mp, c->timeout, NULL, NULL);
+    }
+    int overlay = 0;
+    if (marks) { qa_overlay_marks(c, c->tid); overlay = 1; }
+    if (ann) { qa_overlay_annotate(c, ann); overlay = 1; }
     sbuf p = {0};
     sb_printf(&p, "{\"format\":\"%s\"", fmt);
     if (qv >= 0 && strcmp(fmt, "png")) sb_printf(&p, ",\"quality\":%ld", qv);
@@ -388,38 +533,43 @@ int cmd_shot(ctx_t *c, int argc, char **argv) {
         char *r; jv o, v;
         int rc = ctx_eval(c, b.p, &r, &o);
         sb_free(&b);
-        if (rc) { sb_free(&p); return -1; }
+        if (rc) { if (overlay) qa_overlay_clear(c); sb_free(&p); return -1; }
         json_get(o, "value", &v);
-        sb_printf(&p, ",\"clip\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f,\"scale\":1},\"captureBeyondViewport\":true",
-                  json_get_num(v, "0", 0), json_get_num(v, "1", 0), json_get_num(v, "2", 1), json_get_num(v, "3", 1));
+        double cx = json_get_num(v, "0", 0) - pad, cy = json_get_num(v, "1", 0) - pad;
+        double cw = json_get_num(v, "2", 1) + pad * 2, ch = json_get_num(v, "3", 1) + pad * 2;
+        if (cx < 0) { cw += cx; cx = 0; }
+        if (cy < 0) { ch += cy; cy = 0; }
+        sb_printf(&p, ",\"clip\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f,\"scale\":%g},\"captureBeyondViewport\":true",
+                  cx, cy, cw > 1 ? cw : 1, ch > 1 ? ch : 1, sc > 0 ? sc : 1.0);
         free(r);
     } else if (full) {
         char *r; jv m;
-        if (cdp_call(&c->cdp, c->sid, "Page.getLayoutMetrics", NULL, c->timeout, &r, &m)) { sb_free(&p); return -1; }
+        if (cdp_call(&c->cdp, c->sid, "Page.getLayoutMetrics", NULL, c->timeout, &r, &m)) { if (overlay) qa_overlay_clear(c); sb_free(&p); return -1; }
         double w = json_get_num(m, "cssContentSize.width", json_get_num(m, "contentSize.width", 800));
         double h = json_get_num(m, "cssContentSize.height", json_get_num(m, "contentSize.height", 600));
         free(r);
-        sb_printf(&p, ",\"clip\":{\"x\":0,\"y\":0,\"width\":%.0f,\"height\":%.0f,\"scale\":1},\"captureBeyondViewport\":true", w, h);
+        sb_printf(&p, ",\"clip\":{\"x\":0,\"y\":0,\"width\":%.0f,\"height\":%.0f,\"scale\":%g},\"captureBeyondViewport\":true", w, h, sc > 0 ? sc : 1.0);
     }
     sb_putc(&p, '}');
-    if (c->hold_pid) {
-        /* the keeper's session carries the device metrics: only its capture has the emulated DPR
-         * (a capture with clip/scale from this session would also reset them) */
+    int rc = 0;
+    if (c->hold_pid && !shaped) {
+        /* the keeper's session carries the device metrics: only its capture has the emulated DPR */
         char tmp[PATH_MAX], rp[PATH_MAX];
         const char *dst = file;
         if (!strcmp(file, "-")) {
             char e[48]; snprintf(e, sizeof e, ".shot%d", (int)getpid());
-            if (state_path(c->session, e, tmp, sizeof tmp)) { sb_free(&p); return -1; }
+            if (state_path(c->session, e, tmp, sizeof tmp)) { if (overlay) qa_overlay_clear(c); sb_free(&p); return -1; }
             dst = tmp;
         } else if (file[0] != '/') {
-            if (!getcwd(rp, sizeof rp - 2) || strlen(rp) + strlen(file) + 2 >= sizeof rp) { sb_free(&p); return slim_seterr("path too long"); }
+            if (!getcwd(rp, sizeof rp - 2) || strlen(rp) + strlen(file) + 2 >= sizeof rp) { if (overlay) qa_overlay_clear(c); sb_free(&p); return slim_seterr("path too long"); }
             strcat(rp, "/"); strcat(rp, file); dst = rp;
         }
         sbuf x = {0};
         sb_puts(&x, "\"params\":"); sb_puts(&x, p.p); sb_puts(&x, ",\"path\":"); sb_jstrz(&x, dst);
-        int r = hold_request(c, "shot", c->tid, 0, NULL, x.p, c->timeout);
+        rc = hold_request(c, "shot", c->tid, 0, NULL, x.p, c->timeout);
         sb_free(&x); sb_free(&p);
-        if (r) return -1;
+        if (overlay) qa_overlay_clear(c);
+        if (rc) return -1;
         char *d = NULL; size_t n = 0;
         if (read_file(dst, &d, &n, (size_t)1 << 30)) return -1;
         if (dst == tmp) {
@@ -432,13 +582,18 @@ int cmd_shot(ctx_t *c, int argc, char **argv) {
         return 0;
     }
     char *resp; jv res;
-    int r = cdp_call(&c->cdp, c->sid, "Page.captureScreenshot", p.p, c->timeout, &resp, &res);
+    rc = cdp_call(&c->cdp, c->sid, "Page.captureScreenshot", p.p, c->timeout, &resp, &res);
     sb_free(&p);
-    if (r) return -1;
-    r = save_b64(c, resp, res, file);
+    if (overlay) qa_overlay_clear(c);
+    if (shaped) {
+        cdp_call(&c->cdp, c->sid, "Emulation.clearDeviceMetricsOverride", NULL, 2000, NULL, NULL);
+        if (c->hold_pid) hold_request(c, "reassert", NULL, 0, NULL, NULL, 0);
+    }
+    if (rc) return -1;
+    rc = save_b64(c, resp, res, file);
     free(resp);
-    if (!r) out_s(c, "format", fmt);
-    return r;
+    if (!rc) out_s(c, "format", fmt);
+    return rc;
 }
 
 int cmd_pdf(ctx_t *c, int argc, char **argv) {
@@ -488,16 +643,41 @@ int cmd_frames(ctx_t *c, int argc, char **argv) {
 int cmd_wait(ctx_t *c, int argc, char **argv) {
     int vis = opt_flag(&argc, argv, "--visible");
     int gone = opt_flag(&argc, argv, "--gone");
+    const char *txt = opt_val(c, &argc, argv, "--text");
+    const char *url = opt_val(c, &argc, argv, "--url");
+    const char *by_sel = opt_val(c, &argc, argv, "--selector");
+    const char *tos = opt_val(c, &argc, argv, "--timeout-s");
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 1) return usage_err(c, "wait SELECTOR [--visible] [--gone] [--timeout MS]");
-    sbuf b = {0}, body = {0};
-    sb_puts(&body, vis ? "var ok=!!e&&(function(){var r=e.getBoundingClientRect(),st=getComputedStyle(e);"
-                         "return r.width>0&&r.height>0&&st.visibility!=='hidden'&&st.display!=='none'})();"
-                       : "var ok=!!e;");
-    sb_puts(&body, gone ? "return !ok" : "return ok");
-    js_find(&b, argv[0], body.p);
-    sb_free(&body);
-    long long t0 = now_ms(), dl = t0 + c->timeout;
+    const char *sel = by_sel ? by_sel : (argc == 1 && !txt && !url ? argv[0] : NULL);
+    int kinds = (txt != NULL) + (url != NULL) + (sel != NULL);
+    if (kinds != 1 || ((by_sel || txt || url) && argc > 0))
+        return usage_err(c, "wait (SELECTOR | --selector S | --text T | --url U) [--visible] [--gone] [--timeout MS | --timeout-s S]");
+    int to_ms = c->timeout;
+    if (tos) {
+        double secs = 0;
+        if (parse_double(tos, &secs) || secs <= 0 || secs > 3600) return usage_err(c, "bad --timeout-s");
+        to_ms = (int)(secs * 1000.0);
+    }
+    sbuf b = {0};
+    const char *label = sel ? sel : txt ? txt : url;
+    if (txt) {
+        sb_puts(&b, "(function(t){var ok=((document.body&&document.body.innerText)||'').indexOf(t)>=0;return ");
+        sb_puts(&b, gone ? "!ok" : "ok");
+        sb_puts(&b, "})("); sb_jstrz(&b, txt); sb_putc(&b, ')');
+    } else if (url) {
+        sb_puts(&b, "(function(u){var ok=location.href.indexOf(u)>=0;return ");
+        sb_puts(&b, gone ? "!ok" : "ok");
+        sb_puts(&b, "})("); sb_jstrz(&b, url); sb_putc(&b, ')');
+    } else {
+        sbuf body = {0};
+        sb_puts(&body, vis ? "var ok=!!e&&(function(){var r=e.getBoundingClientRect(),st=getComputedStyle(e);"
+                             "return r.width>0&&r.height>0&&st.visibility!=='hidden'&&st.display!=='none'})();"
+                           : "var ok=!!e;");
+        sb_puts(&body, gone ? "return !ok" : "return ok");
+        js_find(&b, sel, body.p);
+        sb_free(&body);
+    }
+    long long t0 = now_ms(), dl = t0 + to_ms;
     int r = -1;
     for (;;) {
         char *resp; jv o, v;
@@ -505,11 +685,11 @@ int cmd_wait(ctx_t *c, int argc, char **argv) {
         int ok = json_get(o, "value", &v) && json_bool(v);
         free(resp);
         if (ok) { r = 0; break; }
-        if (now_ms() >= dl) { slim_seterr("timeout after %d ms waiting for %s%s", c->timeout, argv[0], gone ? " to disappear" : ""); break; }
+        if (now_ms() >= dl) { slim_seterr("timeout after %d ms waiting for %s%s", to_ms, label, gone ? " to disappear" : ""); break; }
         sleep_ms(50);
     }
     sb_free(&b);
-    if (!r) { out_i(c, "ms", now_ms() - t0); out_t(c, "found %s after %lld ms", argv[0], now_ms() - t0); }
+    if (!r) { out_i(c, "ms", now_ms() - t0); out_t(c, "found %s after %lld ms", label, now_ms() - t0); }
     return r;
 }
 
@@ -610,11 +790,16 @@ int cmd_context_new(ctx_t *c, int argc, char **argv) {
 
 int cmd_context_close(ctx_t *c, int argc, char **argv) {
     if (opt_done(c, &argc, argv)) return -1;
-    if (argc != 1) return usage_err(c, "context-close ID");
+    if (argc != 1) return usage_err(c, "context-close ID|NAME");
+    char *resolved = NULL;
+    const char *id = argv[0];
+    if (qa_context_resolve(c, argv[0], 0, &resolved) == 0 && resolved) id = resolved;
     sbuf p = {0};
-    sb_puts(&p, "{\"browserContextId\":"); sb_jstrz(&p, argv[0]); sb_putc(&p, '}');
+    sb_puts(&p, "{\"browserContextId\":"); sb_jstrz(&p, id); sb_putc(&p, '}');
     int r = ctx_call(c, 0, "Target.disposeBrowserContext", p.p, NULL, NULL);
     sb_free(&p);
+    if (!r) qa_context_forget(c, argv[0]);
+    free(resolved);
     if (r) return -1;
     if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->page_on = c->net_on = c->rt_on = 0; }
     out_s(c, "context", argv[0]); out_t(c, "closed context %s", argv[0]);

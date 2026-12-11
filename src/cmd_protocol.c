@@ -385,7 +385,7 @@ static int cmd_script(ctx_t *c, int argc, char **argv) {
 static int dialog_policy_set(ctx_t *c, const char *pol) {
     state_set(&c->st.dlg, pol);
     c->st.gen++;
-    if (state_save(&c->st)) return -1;
+    if (ctx_save_state(c)) return -1;
     return hold_ready(c);
 }
 
