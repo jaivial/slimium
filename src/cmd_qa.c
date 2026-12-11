@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "qa.h"
+#include "b64.h"
 #include "gov.h"
 #include "hold.h"
 #include "interact.h"
@@ -1365,6 +1366,149 @@ static int cmd_seo(ctx_t *c, int argc, char **argv) {
     return 0;
 }
 
+
+/* ---- serp: Google results as seen from a location (uule + hl/gl) ---- */
+static void uule_of(const char *canonical, sbuf *out) {
+    static const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t n = strlen(canonical);
+    char *b = xmalloc(((n + 2) / 3) * 4 + 4);
+    size_t bl = b64_encode((const unsigned char *)canonical, n, b);
+    b[bl] = 0;
+    sb_puts(out, "w+CAIQICI");
+    sb_putc(out, keys[n % (sizeof keys - 1)]);
+    for (size_t i = 0; i < bl; i++) {   /* URL-encode '+', '/', '=' */
+        char ch = b[i];
+        if (ch == '+') sb_puts(out, "%2B"); else if (ch == '/') sb_puts(out, "%2F"); else if (ch == '=') sb_puts(out, "%3D"); else sb_putc(out, ch);
+    }
+    free(b);
+}
+static void url_q(sbuf *b, const char *s) {
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (isalnum(ch) || strchr("-_.~", ch)) sb_putc(b, (char)ch);
+        else if (ch == ' ') sb_putc(b, '+');
+        else sb_printf(b, "%%%02X", ch);
+    }
+}
+static const char SERP_JS[] =
+"(function(){if(/\\/sorry\\//.test(location.pathname)||document.querySelector('form#captcha-form,#recaptcha'))return {blocked:true,url:location.href};"
+"function real(a,box){var h=a.getAttribute('data-href')||a.getAttribute('href')||'';try{var u=new URL(h,location.href);"
+"if(!/(^|\\.)google\\./.test(u.hostname)&&/^https?:/.test(u.href))return u.href;"
+"var t=u.searchParams.get('q')||u.searchParams.get('adurl')||u.searchParams.get('url');if(t&&/^https?:\\/\\//.test(t))return t}catch(e){}"
+"var c=box&&box.querySelector('cite');if(c){var m=c.innerText.trim().split(/\\s+\u203a\\s+/)[0];if(/^https?:\\/\\//.test(m))return m;if(/^[\\w.-]+\\.[a-z]{2,}/i.test(m))return 'https://'+m}return null}"
+"var out=[],seen={};document.querySelectorAll('#search a h3, #rso a h3').forEach(function(h){var a=h.closest('a');if(!a)return;"
+"var box=a.closest('[data-hveid],.g,.MjjYud')||a.parentElement;var u=real(a,box);if(!u||seen[u+h.innerText])return;seen[u+h.innerText]=1;"
+"var sn=box?(box.querySelector('[data-sncf],.VwiC3b,[style*=\"-webkit-line-clamp\"]')||{}).innerText||'':'';"
+"out.push({rank:out.length+1,title:h.innerText.trim(),url:u,domain:(new URL(u)).hostname.replace(/^www\\./,''),snippet:sn.replace(/\\s+/g,' ').trim().slice(0,300)})});"
+"var local=[...document.querySelectorAll('[data-local-attribute] , .VkpGBb')].length;"
+"var ads=document.querySelectorAll('[data-text-ad], #tads [data-hveid]').length;"
+"return {blocked:false,url:location.href,results:out.slice(0,20),local_pack:local>0,ads:ads}})()";
+
+static int serp_one(ctx_t *c, const char *query, const char *geo, const char *hl, const char *gl, int num, sbuf *json) {
+    sbuf u = {0};
+    sb_puts(&u, "https://www.google.com/search?q="); url_q(&u, query);
+    sb_printf(&u, "&num=%d&pws=0", num);
+    if (hl) { sb_puts(&u, "&hl="); url_q(&u, hl); }
+    if (gl) { sb_puts(&u, "&gl="); url_q(&u, gl); }
+    if (geo) { sb_puts(&u, "&uule="); uule_of(geo, &u); }
+    char *nav_av[3] = {"nav", u.p, NULL};
+    int rc = cli_invoke(c, 2, nav_av);
+    sb_free(&u);
+    sb_reset(&c->oj); sb_reset(&c->ot);
+    if (rc) return -1;
+    char *resp; jv obj, val;
+    if (ctx_eval(c, SERP_JS, &resp, &obj) || !json_get(obj, "value", &val)) { free(resp); return slim_seterr("serp: could not read the results page"); }
+    jv b;
+    if (json_get(val, "blocked", &b) && json_bool(b)) {
+        free(resp);
+        return slim_seterr("Google answered with a challenge (\"unusual traffic\"): stop, wait, or hand the tab to a person (slimium handoff); try start --xvfb");
+    }
+    sb_puts(json, "{\"geo\":"); sb_jstrz(json, geo ? geo : "");
+    sb_puts(json, ",\"page\":"); sb_add(json, val.p, val.n); sb_putc(json, '}');
+    free(resp);
+    return 0;
+}
+
+static int cmd_serp(ctx_t *c, int argc, char **argv) {
+    const char *geos[8]; int ng = 0;
+    for (int i = 0; i < argc; i++)   /* --geo may repeat */
+        if (!strcmp(argv[i], "--geo") && i + 1 < argc && ng < 8) {
+            geos[ng++] = argv[i + 1];
+            for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
+            argc -= 2; i--;
+        }
+    const char *uu = opt_val(c, &argc, argv, "--uule");
+    if (uu) { sbuf e = {0}; uule_of(uu, &e); out_s(c, "uule", e.p); out_t(c, "%s", e.p); sb_free(&e); return 0; }
+    const char *hl = opt_val(c, &argc, argv, "--hl");
+    const char *gl = opt_val(c, &argc, argv, "--gl");
+    const char *nums = opt_val(c, &argc, argv, "--num");
+    int cmp = opt_flag(&argc, argv, "--compare");
+    if (opt_done(c, &argc, argv)) return -1;
+    if (argc >= 1 && !strcmp(argv[0], "compare")) { cmp = 1; argc--; argv++; }
+    if (argc != 1) return usage_err(c, "serp QUERY [--geo \"Town,Region,Country\"]... [--hl es] [--gl ES] [--num 10] [--compare]");
+    long num = 10;
+    if (nums && (parse_int(nums, &num) || num < 1 || num > 100)) return usage_err(c, "--num must be 1..100");
+    if (cmp && ng < 2) return usage_err(c, "serp --compare needs at least two --geo");
+    sbuf all = {0}; sb_putc(&all, '[');
+    int n = ng ? ng : 1;
+    for (int i = 0; i < n; i++) {
+        if (i) { sb_putc(&all, ','); sleep_ms(1500 + (int)(now_ms() % 1500)); }  /* polite spacing */
+        if (serp_one(c, argv[0], ng ? geos[i] : NULL, hl, gl, (int)num, &all)) { sb_free(&all); return -1; }
+    }
+    sb_putc(&all, ']');
+    out_s(c, "query", argv[0]);
+    out_raw(c, "serps", all.p, all.n);
+    jv arr, one; size_t pos = 0;
+    if (json_parse(all.p, all.n, &arr) == 0)
+        while (json_next(arr, &pos, NULL, &one)) {
+            char *g = json_get_str(one, "geo");
+            out_t(c, "%s== %s\n", c->ot.n ? "\n" : "", g && *g ? g : "(this machine's location)");
+            jv res, r; size_t rp = 0;
+            if (json_get(one, "page.results", &res))
+                while (json_next(res, &rp, NULL, &r)) {
+                    char *d = json_get_str(r, "domain"), *t = json_get_str(r, "title");
+                    out_t(c, "%2.0f. %-28s %s\n", json_get_num(r, "rank", 0), d ? d : "", t ? t : "");
+                    free(d); free(t);
+                }
+            free(g);
+        }
+    if (cmp && ng >= 2 && json_parse(all.p, all.n, &arr) == 0) {
+        /* domains in each location's top results, and what differs */
+        out_t(c, "\n== differences (domain: rank per location)\n");
+        char *doms[256]; int nd = 0;
+        pos = 0;
+        while (json_next(arr, &pos, NULL, &one)) {
+            jv res, r; size_t rp = 0;
+            if (json_get(one, "page.results", &res))
+                while (json_next(res, &rp, NULL, &r) && nd < 256) {
+                    char *d = json_get_str(r, "domain"); int dup = 0;
+                    for (int k = 0; k < nd && !dup; k++) dup = d && !strcmp(doms[k], d);
+                    if (d && !dup) doms[nd++] = d; else free(d);
+                }
+        }
+        for (int k = 0; k < nd; k++) {
+            sbuf line = {0}; int ranks_differ = 0, first = -2;
+            pos = 0;
+            while (json_next(arr, &pos, NULL, &one)) {
+                int rank = -1; jv res, r; size_t rp = 0;
+                if (json_get(one, "page.results", &res))
+                    while (json_next(res, &rp, NULL, &r)) {
+                        char *d = json_get_str(r, "domain");
+                        if (d && !strcmp(d, doms[k]) && rank < 0) rank = (int)json_get_num(r, "rank", 0);
+                        free(d);
+                    }
+                if (first == -2) first = rank; else if (rank != first) ranks_differ = 1;
+                if (rank > 0) sb_printf(&line, " %3d", rank); else sb_puts(&line, "   -");
+            }
+            if (ranks_differ) out_t(c, "%-30s%s\n", doms[k], line.p ? line.p : "");
+            sb_free(&line); free(doms[k]);
+        }
+    }
+    if (!ng) out_t(c, "\nnote: no --geo given; results reflect this machine's IP and settings");
+    sb_free(&all);
+    return 0;
+}
+
 static int cmd_login(ctx_t *c, int argc, char **argv) {
     if (opt_done(c, &argc, argv) || argc) return usage_err(c, "login");
     out_s(c, "mode", "direct");
@@ -1388,6 +1532,7 @@ static const cmd_def QA_COMMANDS[] = {
     {"challenge", cmd_handoff, 0, "alias for handoff"},
     {"session", cmd_session, 0, "save|load|list|rm NAME [--context C]  save/restore cookies & storage"},
     {"seo", cmd_seo, 0, "audit [URL] [--keywords a,b] [--md] | robots [URL] | crawl URL [--max-pages N] [--delay-ms MS]  in-browser SEO"},
+    {"serp", cmd_serp, 0, "QUERY [--geo \"Town,Region,Country\"]... [--hl es] [--gl ES] [--num N] [--compare]  Google results as seen from a location"},
     {"login", cmd_login, 0, "manual sign-in / credential guidance"},
 };
 

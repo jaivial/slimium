@@ -345,11 +345,77 @@ static int prune_restored_tabs(const char *wsurl, int timeout) {
     return 0;
 }
 
+
+/* ---- private X display (start --xvfb) ----
+ * Some sites answer a headless browser differently from a desktop one (Gemini replies with a
+ * canned refusal, Cloudflare shows its challenge). A real window on a private Xvfb is the same
+ * browser a person runs, with no display of the user's touched. Recorded in <session>.xvfb as
+ * "<pid> <display>"; `stop` ends it. */
+static int xvfb_alive(int pid) {
+    char p[64], comm[32] = ""; FILE *f;
+    snprintf(p, sizeof p, "/proc/%d/comm", pid);
+    if (!(f = fopen(p, "r"))) return 0;
+    if (!fgets(comm, sizeof comm, f)) comm[0] = 0;
+    fclose(f);
+    return !strncmp(comm, "Xvfb", 4);
+}
+static void xvfb_stop(const char *session) {
+    char p[4096], *d; size_t n;
+    if (state_path(session, ".xvfb", p, sizeof p) || read_file(p, &d, &n, 256)) return;
+    int pid = atoi(d); free(d);
+    if (pid > 0 && xvfb_alive(pid)) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 40 && xvfb_alive(pid); i++) sleep_ms(50);
+        if (xvfb_alive(pid)) kill(pid, SIGKILL);
+    }
+    unlink(p);
+}
+/* Start Xvfb on the first free display >= 100; sets DISPLAY for the engine. 0 ok. */
+static int xvfb_start(const char *session, int w, int h, char *disp, size_t dn) {
+    char *bin = find_in_path("Xvfb");
+    if (!bin) return slim_seterr("--xvfb needs Xvfb (dnf install xorg-x11-server-Xvfb)");
+    int num = -1;
+    for (int i = 100; i < 200 && num < 0; i++) {
+        char a[64], b[64];
+        snprintf(a, sizeof a, "/tmp/.X11-unix/X%d", i); snprintf(b, sizeof b, "/tmp/.X%d-lock", i);
+        if (access(a, F_OK) && access(b, F_OK)) num = i;
+    }
+    if (num < 0) { free(bin); return slim_seterr("no free X display in :100-:199"); }
+    snprintf(disp, dn, ":%d", num);
+    char screen[48]; snprintf(screen, sizeof screen, "%dx%dx24", w, h);
+    pid_t pid = fork();
+    if (pid < 0) { free(bin); return slim_seterr("fork: %s", strerror(errno)); }
+    if (pid == 0) {
+        setsid();
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        closefrom(3);
+        char *av[] = {bin, disp, "-screen", "0", screen, "-nolisten", "tcp", "-dpi", "96", NULL};
+        execv(bin, av);
+        _exit(127);
+    }
+    free(bin);
+    char sock[64]; snprintf(sock, sizeof sock, "/tmp/.X11-unix/X%d", num);
+    for (int i = 0; i < 100 && access(sock, F_OK); i++) sleep_ms(50);
+    if (access(sock, F_OK)) { kill(pid, SIGKILL); return slim_seterr("Xvfb %s did not come up", disp); }
+    char p[4096], b[64];
+    if (state_path(session, ".xvfb", p, sizeof p) == 0) {
+        int k = snprintf(b, sizeof b, "%d %s\n", (int)pid, disp);
+        write_file(p, b, (size_t)k, 1);
+    }
+    setenv("DISPLAY", disp, 1);
+    unsetenv("WAYLAND_DISPLAY");
+    return 0;
+}
+
 /* ---- commands ---- */
 int cmd_start(ctx_t *c, int argc, char **argv) {
     const char *prof = opt_val(c, &argc, argv, "--profile");
     const char *user = opt_val(c, &argc, argv, "--user");
     int headful = opt_flag(&argc, argv, "--headful");
+    int xvfb = opt_flag(&argc, argv, "--xvfb");
+    if (!xvfb) { const char *xe = getenv("SLIM_XVFB"); xvfb = xe && *xe && strcmp(xe, "0"); }
+    if (xvfb) headful = 1;
     const char *udd = opt_val(c, &argc, argv, "--user-data-dir");
     const char *eng = opt_val(c, &argc, argv, "--engine");
     const char *win = opt_val(c, &argc, argv, "--window");
@@ -392,6 +458,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         state_remove(c->session);
     }
     hold_cleanup(c->session);
+    xvfb_stop(c->session);
 
     int port = c->port;
     if (port) {
@@ -476,6 +543,10 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     char **av = slim_profile_merge_argv(level, engine, n, args);
     if (!av) { free(args); free(engine); return slim_seterr("out of memory"); }
 
+    char disp[16] = "";
+    if (xvfb && xvfb_start(c->session, ww > 0 ? ww : 1440, wh > 0 ? wh : 900, disp, sizeof disp)) {
+        free(av); free(args); free(engine); return -1;
+    }
     if (gov_on) slim_engine_fadvise(engine);
     pid_t pid = fork();
     if (pid < 0) { free(av); free(args); free(engine); return slim_seterr("fork: %s", strerror(errno)); }
@@ -502,6 +573,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         if (waitpid(pid, &status, WNOHANG) == pid) {
             char t[300]; tail_log(logp, t, sizeof t);
             free(engine);
+            xvfb_stop(c->session);
             return slim_seterr("browser exited during startup (log %s)%s%s", logp, *t ? ": " : "", t);
         }
         if (cdp_browser_url(port, 500, &wsurl, NULL) == 0) break;
@@ -509,6 +581,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
             kill(-pid, SIGKILL); kill(pid, SIGKILL);
             waitpid(pid, NULL, 0);
             free(engine);
+            xvfb_stop(c->session);
             return slim_seterr("browser DevTools did not come up on port %d within %d ms (log %s)", port, c->timeout, logp);
         }
         sleep_ms(50);
@@ -544,6 +617,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (user) { out_s(c, "user", user); out_s(c, "password_store", store); }
     out_s(c, "user_data_dir", rud);
     out_b(c, "headless", !headful); out_s(c, "engine", engine); out_s(c, "log", logp);
+    if (disp[0]) { out_s(c, "display", disp); out_t(c, " on Xvfb %s", disp); }
     state_free(&s);
     return 0;
 }
@@ -590,6 +664,7 @@ int cmd_stop(ctx_t *c, int argc, char **argv) {
     }
     state_remove(c->session);
     hold_cleanup(c->session);
+    xvfb_stop(c->session);
     out_b(c, "keeper_stopped", kept);
     static const char *const hw[] = {"was not running", "closed", "terminated", "killed"};
     out_t(c, "stopped session %s (%s)", c->session, hw[how]);
