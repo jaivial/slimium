@@ -16,11 +16,11 @@ ifeq ($(wildcard src/mem.c),)
 SRCS += src/mem_stub.c
 endif
 OBJS := $(SRCS:src/%.c=$(BUILD)/%.o)
-LIBSRCS := src/util.c src/json.c src/b64.c src/ws.c src/cookiedb.c
+LIBSRCS := src/crypto.c src/util.c src/json.c src/b64.c src/ws.c src/cookiedb.c
 HDRS := $(wildcard src/*.h)
 
 .PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan bench size
-MODULE_TESTS := tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh
+MODULE_TESTS := tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh
 all: slimium slimium-chrome
 
 $(BUILD)/%.o: src/%.c $(HDRS) | $(BUILD)
