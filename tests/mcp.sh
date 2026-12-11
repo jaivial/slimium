@@ -355,8 +355,16 @@ try:
                                  "mcp_rss_kb": mcp_rss}, separators=(",", ":")), flush=True)
     check(mcp_bench["calls"] == cli_bench["calls"] == batch_bench["calls"] == 100, "benchmark workloads equal")
 
+    # The browser was started by this MCP process, so it is its child and this same process stops it:
+    # it must bury it. Left a zombie, the browser outlived the stop until the client went away and,
+    # still a member of the browser's process group, made the stop sit out its leftover wait in full.
+    stop_started = time.monotonic()
     client.payload("browser_stop")
+    stop_ms = (time.monotonic() - stop_started) * 1000
     stopped = True
+    check(not os.path.exists(f"/proc/{started['pid']}"),
+          f"browser reaped by the process that stopped it ({stop_ms:.0f} ms)")
+    check(stop_ms < 1500, f"browser_stop does not wait out the leftover timeout ({stop_ms:.0f} ms)")
     remaining_out, stderr, rc = client.close()
     check(rc == 0, "clean MCP shutdown on stdin EOF")
     check(remaining_out == b"", "no trailing stdout noise")

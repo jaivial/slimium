@@ -18,6 +18,9 @@ ST=$(mktemp -d /tmp/slim-gov-test.XXXXXX)
 # Short timings, so the passes this script waits for come soon; the quiet wait and the growth
 # triggers have their own block below.
 export SLIM_STATE_DIR=$ST SLIM_GOV_LOG=$ST/gov.log SLIM_GOV_IDLE_MS=2000 SLIM_GOV_RECLAIM_S=8 SLIM_GOV_QUIET_S=3
+# Enough engine-copy slots that browsers elsewhere on the machine (the user's cu-slim, another test
+# run) never push these two into the shared last slot.
+export SLIM_ENGINE_COPIES=16
 unset SLIM_GOV SLIM_SCOPE SLIM_GOV_HIBERNATE
 WPID= SPID= BG=
 cleanup() {
@@ -67,7 +70,9 @@ for i in $(seq 1 100); do
 done
 EA=$(readlink /proc/"$P"/exe) EW=$(readlink /proc/"$WPID"/exe)
 ok engine-copy "case \$EA in */slimium/engines/*) true;; *) false;; esac" "session engine $EA"
-ok engine-copy-per-browser '[ "$EA" != "$EW" ] && case $EW in */slimium/engines/*) true;; *) false;; esac' "$EA vs $EW"
+# ...one copy each, in different slots. The entry of a copy may be a launcher script (google-chrome)
+# that execs a sibling ELF, so a slot is busy when any process runs a file out of it.
+ok engine-copy-per-browser '[ "${EA%/*}" != "${EW%/*}" ] && case $EW in */slimium/engines/*) true;; *) false;; esac' "session ${EA%/*} vs wrapper ${EW%/*}"
 SCG=$(child_cg "$P")
 ok scoped "case \$SCG in */slimium-$P-*.scope) true;; *) false;; esac" "zygote cgroup $SCG"
 for f in form links long iframe render; do "$BIN" --session ga open "file://$FX/$f.html" >/dev/null; done

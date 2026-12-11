@@ -1274,12 +1274,15 @@ static void rm_copy(const char *dir) {
     rmdir(dir);
 }
 
-/* Is path the executable of a running process (another browser using this copy)? */
-static int exe_in_use(const char *path) {
+/* Is a running process executing a file out of this engine copy (another browser using the slot)? The
+ * copy's entry may be a launcher script (google-chrome) that execs a sibling ELF, and the browser may
+ * be the ELF next to it: every file of the copy counts, not only the entry. */
+static int exe_in_use(const char *dir) {
     DIR *d = opendir("/proc");
     if (!d) return 0;
     struct dirent *de;
     char p[64], x[PATH_MAX];
+    size_t dl = strlen(dir);
     int used = 0;
     while (!used && (de = readdir(d))) {
         if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
@@ -1287,7 +1290,7 @@ static int exe_in_use(const char *path) {
         ssize_t l = readlink(p, x, sizeof x - 1);
         if (l <= 0) continue;
         x[l] = 0;
-        used = !strcmp(x, path);
+        used = !strncmp(x, dir, dl) && x[dl] == '/';
     }
     closedir(d);
     return used;
@@ -1358,7 +1361,7 @@ char *slim_engine_private(const char *engine) {
     for (long i = 0; i < slots && got < 0; i++) {
         if (i) snprintf(fin, sizeof fin, "%s/%s.%ld", root, key, i); else snprintf(fin, sizeof fin, "%s/%s", root, key);
         snprintf(p, sizeof p, "%s/%s", fin, base);
-        if (access(p, X_OK) == 0 && exe_in_use(p)) continue;
+        if (access(p, X_OK) == 0 && exe_in_use(fin)) continue;
         if (engine_slot(root, fin, sdir, base, src, st.st_size) == 0) got = (int)i;
         else break;
     }
