@@ -11,6 +11,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 static int no_args(ctx_t *c, int argc, char **argv, const char *name) {
     if (opt_done(c, &argc, argv)) return -1;
@@ -230,7 +231,7 @@ int cmd_open(ctx_t *c, int argc, char **argv) {
     char *tid = json_get_str(res, "targetId");
     free(resp);
     if (!tid) return slim_seterr("Target.createTarget: no targetId");
-    r = ctx_attach(c, tid);
+    r = ctx_attach(c, tid, bg);
     out_s(c, "id", tid);
     if (r) { free(tid); return -1; }
     if (argc == 1) {
@@ -285,7 +286,7 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
         if (!still) break;
     }
     if (c->tid && !strcmp(c->tid, tid)) {
-        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL;
+        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0;
         c->page_on = c->net_on = c->rt_on = 0;
         cdp_flush(&c->cdp, "*", NULL);
     }
@@ -305,7 +306,7 @@ int cmd_switch(ctx_t *c, int argc, char **argv) {
     sb_puts(&p, "{\"targetId\":"); sb_jstrz(&p, tid); sb_putc(&p, '}');
     int r = ctx_call(c, 0, "Target.activateTarget", p.p, NULL, NULL);
     sb_free(&p);
-    if (!r) r = ctx_attach(c, tid);
+    if (!r) r = ctx_attach(c, tid, 0);
     if (!r) r = cdp_call(&c->cdp, c->sid, "Page.bringToFront", NULL, c->timeout, NULL, NULL); /* make it visible */
     if (!r) { out_s(c, "id", tid); out_t(c, "%s\t", tid); out_page(c); }
     free(tid);
@@ -570,13 +571,26 @@ int cmd_shot(ctx_t *c, int argc, char **argv) {
         sb_free(&x); sb_free(&p);
         if (overlay) qa_overlay_clear(c);
         if (rc) return -1;
-        char *d = NULL; size_t n = 0;
-        if (read_file(dst, &d, &n, (size_t)1 << 30)) return -1;
-        if (dst == tmp) {
-            unlink(tmp);
-            if (fwrite(d, 1, n, stdout) != n) { free(d); return slim_seterr("write stdout failed"); }
+        /* The keeper already wrote the image. Only stdout needs the bytes. */
+        struct stat st;
+        if (stat(dst, &st) || st.st_size < 0) {
+            if (dst == tmp) unlink(tmp);
+            return slim_seterr("cannot stat screenshot %s", dst);
         }
-        free(d);
+        size_t n = (size_t)st.st_size;
+        if (dst == tmp) {
+            FILE *fp = fopen(tmp, "rb");
+            unlink(tmp);
+            if (!fp) return slim_seterr("cannot read screenshot");
+            char buf[16384];
+            size_t len, sent = 0;
+            while ((len = fread(buf, 1, sizeof buf, fp)) > 0) {
+                if (fwrite(buf, 1, len, stdout) != len) break;
+                sent += len;
+            }
+            fclose(fp);
+            if (sent != n) return slim_seterr("screenshot transfer failed");
+        }
         out_s(c, "file", file); out_i(c, "bytes", (long long)n); out_s(c, "format", fmt);
         if (strcmp(file, "-")) out_t(c, "%s\t%ld bytes", file, (long)n);
         return 0;
@@ -801,7 +815,7 @@ int cmd_context_close(ctx_t *c, int argc, char **argv) {
     if (!r) qa_context_forget(c, argv[0]);
     free(resolved);
     if (r) return -1;
-    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->page_on = c->net_on = c->rt_on = 0; }
+    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0; c->page_on = c->net_on = c->rt_on = 0; }
     out_s(c, "context", argv[0]); out_t(c, "closed context %s", argv[0]);
     return 0;
 }

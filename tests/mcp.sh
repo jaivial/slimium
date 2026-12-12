@@ -20,7 +20,7 @@ export SLIM_MCP_LOG=$TMP/mcp.log
 # MCP must suppress CDP debug traces because they can contain form input.
 export SLIM_DEBUG=1
 python3 - "$BIN" "$SES" "$PORT" "$TMP" <<'PY'
-import json, os, pathlib, select, shlex, socket, statistics, struct
+import base64, json, os, pathlib, select, shlex, socket, statistics, struct
 import subprocess, sys, time
 
 bin_path = str(pathlib.Path(sys.argv[1]).resolve())
@@ -246,13 +246,45 @@ try:
     check(value["value"] == [640, 480], "viewport applied persistently")
     for fmt, suffix in (("png", "png"), ("jpeg", "jpg"), ("webp", "webp")):
         path = tmp / f"shot.{suffix}"
-        shot, _ = client.payload("screenshot", {"path": str(path), "format": fmt})
+        shot, result = client.payload("screenshot", {"path": str(path), "format": fmt})
         check(shot["file"] == str(path) and shot["bytes"] > 1000 and
               shot["width"] == 640 and shot["height"] == 480 and path.is_file(),
               f"screenshot {fmt} file and dimensions")
-        check("base64" not in json.dumps(shot).lower(), f"screenshot {fmt} not inline")
+        check(len(result["content"]) == 1, f"screenshot {fmt} not inline")
+        _, result = client.payload("screenshot", {"path": str(path), "format": fmt, "inline": True})
+        image = result["content"][1]
+        check(image["type"] == "image" and image["mimeType"] == f"image/{fmt}" and
+              base64.b64decode(image["data"], validate=True) == path.read_bytes(),
+              f"screenshot {fmt} inline bytes match file")
+    shot, result = client.payload("screenshot", {"format": "jpeg"})
+    image = result["content"][1]
+    check(image["mimeType"] == "image/jpeg" and
+          base64.b64decode(image["data"], validate=True).startswith(b"\xff\xd8") and
+          not pathlib.Path(shot["file"]).exists(), "temporary JPEG returned inline and removed")
     png = (tmp / "shot.png").read_bytes()
     check(struct.unpack(">II", png[16:24]) == (640, 480), "PNG dimensions match file")
+    # Incompressible pixels exercise many chunks and the old 1 MiB header limit.
+    client.payload("viewport", {"width": 960, "height": 540})
+    client.payload("eval", {"expression": """(() => {
+        const c = document.createElement('canvas');
+        c.width = 960; c.height = 540; c.style = 'position:fixed;inset:0';
+        document.body.append(c);
+        const g = c.getContext('2d'), im = g.createImageData(960, 540);
+        let seed = 7;
+        for (let i = 0; i < im.data.length; ++i) {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            im.data[i] = i % 4 === 3 ? 255 : seed >>> 24;
+        }
+        g.putImageData(im, 0, 0);
+    })()"""})
+    path = tmp / "noise.png"
+    shot, result = client.payload("screenshot", {"path": str(path), "inline": True})
+    check(shot["bytes"] > 1 << 20 and (shot["width"], shot["height"]) == (960, 540) and
+          base64.b64decode(result["content"][1]["data"], validate=True) == path.read_bytes(),
+          "large inline PNG dimensions and bytes")
+    raw = subprocess.check_output([bin_path, "--session", session, "shot", "-"],
+                                  stderr=subprocess.DEVNULL)
+    check(raw == path.read_bytes(), "CLI shot to stdout matches large MCP screenshot")
     client.payload("viewport", {"reset": True})
 
     tabs, _ = client.payload("tabs")

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define MCP_MAX_MESSAGE (16u << 20)
 #define MCP_MAX_ARGS 128
@@ -810,11 +811,9 @@ static unsigned be16(const unsigned char *p) { return ((unsigned)p[0] << 8) | p[
 static unsigned le16(const unsigned char *p) { return ((unsigned)p[1] << 8) | p[0]; }
 static unsigned le24(const unsigned char *p) { return ((unsigned)p[2] << 16) | ((unsigned)p[1] << 8) | p[0]; }
 static unsigned be32(const unsigned char *p) { return ((unsigned)be16(p) << 16) | be16(p + 2); }
-static void image_dimensions(const char *path, unsigned *width, unsigned *height) {
-    *width = *height = 0;
-    char *data = NULL; size_t n = 0;
-    if (read_file(path, &data, &n, 1u << 20)) return;
-    unsigned char *d = (unsigned char *)data;
+static void image_dimensions(FILE *fp, unsigned *width, unsigned *height) {
+    unsigned char d[32];
+    size_t n = fread(d, 1, sizeof d, fp);
     if (n >= 24 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
         *width = be32(d + 16); *height = be32(d + 20);
     } else if (n >= 30 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) {
@@ -827,28 +826,27 @@ static void image_dimensions(const char *path, unsigned *width, unsigned *height
             *width = le16(d + 26) & 0x3fff; *height = le16(d + 28) & 0x3fff;
         }
     } else if (n >= 4 && d[0] == 0xff && d[1] == 0xd8) {
-        size_t i = 2;
-        while (i + 9 < n) {
-            if (d[i] != 0xff) { i++; continue; }
-            while (i < n && d[i] == 0xff) i++;
-            if (i >= n) break;
-            unsigned marker = d[i++];
-            if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd9)) continue;
-            if (i + 2 > n) break;
-            unsigned len = be16(d + i);
-            if (len < 2 || i + len > n) break;
-            int sof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
-                      (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
-            if (sof && len >= 7) {
-                *height = be16(d + i + 3); *width = be16(d + i + 5); break;
+        /* Skip JPEG segments without reading potentially large APP payloads. */
+        long pos = 2;
+        while (pos < (1 << 20) && !fseek(fp, pos, SEEK_SET)) {
+            if (fgetc(fp) != 0xff) break;
+            int marker;
+            do { marker = fgetc(fp); } while (marker == 0xff);
+            if (marker == EOF || marker == 0xd9 || marker == 0xda) break;
+            pos = ftell(fp);
+            if (pos < 0) break;
+            if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+            if (fread(d, 1, 7, fp) != 7 || be16(d) < 2) break;
+            if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
+                if (be16(d) >= 7) { *height = be16(d + 3); *width = be16(d + 5); }
+                break;
             }
-            i += len;
+            pos += be16(d);
         }
     }
-    free(data);
 }
 
-typedef struct { char *b64; char mime[32]; } inline_img;
+typedef struct { FILE *fp; size_t bytes; const char *mime; } inline_img;
 
 static int run_tool(server_t *s, const tool_def *t, jv args, sbuf *out, int *is_error, inline_img *img) {
     *is_error = 0;
@@ -884,7 +882,8 @@ static int run_tool(server_t *s, const tool_def *t, jv args, sbuf *out, int *is_
         return 0;
     }
 
-    char tmp_shot[PATH_MAX] = "";
+    char tmp_shot[] = "/tmp/slim-mcp-shot-XXXXXX";
+    int temporary = 0;
     int want_inline = 0;
     if (t->kind == T_SHOT) {
         int has_path = json_get(args, "path", NULL);
@@ -892,40 +891,43 @@ static int run_tool(server_t *s, const tool_def *t, jv args, sbuf *out, int *is_
         if (member(args, "inline", J_BOOL, &inl)) return -1;
         want_inline = (inl.t != J_NONE) ? json_bool(inl) : !has_path;
         if (!has_path) {
-            char *fmt = json_get_str(args, "format");
-            snprintf(tmp_shot, sizeof tmp_shot, "/tmp/slim-mcp-shot-%d.%s", (int)getpid(), fmt ? fmt : "png");
-            free(fmt);
+            int fd = mkstemp(tmp_shot);
+            if (fd < 0) return slim_seterr("cannot create temporary screenshot");
+            close(fd);
+            temporary = 1;
         }
     }
 
     argv_t av = {0};
-    if (build_args(s, t, args, &av, tmp_shot[0] ? tmp_shot : NULL)) { av_free(&av); return -1; }
+    if (build_args(s, t, args, &av, temporary ? tmp_shot : NULL)) {
+        if (temporary) unlink(tmp_shot);
+        av_free(&av); return -1;
+    }
     invoke_result ir;
     invoke_argv(s, av.v, av.n, 0, &ir);
     if (t->kind == T_SHOT && !ir.rc) {
         char *path = json_get_str(args, "path");
         const char *readp = path ? path : tmp_shot;
-        unsigned w = 0, h = 0;
-        if (readp && *readp) image_dimensions(readp, &w, &h);
-        if (w && h) { out_i(s->c, "width", w); out_i(s->c, "height", h); }
-        if (want_inline && readp && *readp) {
-            char *raw = NULL; size_t raw_n = 0;
-            if (read_file(readp, &raw, &raw_n, 12u << 20) == 0) {
-                char *enc = xmalloc(((raw_n + 2) / 3) * 4 + 4);
-                size_t el = b64_encode((const unsigned char *)raw, raw_n, enc);
-                enc[el] = 0;
-                img->b64 = enc;
+        FILE *fp = fopen(readp, "rb");
+        if (fp) {
+            unsigned w = 0, h = 0;
+            image_dimensions(fp, &w, &h);
+            if (w && h) { out_i(s->c, "width", w); out_i(s->c, "height", h); }
+            struct stat st;
+            if (want_inline && !fstat(fileno(fp), &st) && S_ISREG(st.st_mode) &&
+                st.st_size > 0 && st.st_size <= (12 << 20) && !fseek(fp, 0, SEEK_SET)) {
+                img->fp = fp;
+                img->bytes = (size_t)st.st_size;
                 char *fmt = json_get_str(args, "format");
                 const char *ext = fmt ? fmt : (strrchr(readp, '.') ? strrchr(readp, '.') + 1 : "png");
-                if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg")) snprintf(img->mime, sizeof img->mime, "image/jpeg");
-                else if (!strcasecmp(ext, "webp")) snprintf(img->mime, sizeof img->mime, "image/webp");
-                else snprintf(img->mime, sizeof img->mime, "image/png");
-                free(fmt); free(raw);
-            }
+                img->mime = (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg")) ? "image/jpeg" :
+                            !strcasecmp(ext, "webp") ? "image/webp" : "image/png";
+                free(fmt);
+            } else fclose(fp);
         }
-        if (tmp_shot[0]) unlink(tmp_shot);
         free(path);
     }
+    if (temporary) unlink(tmp_shot);
     format_invoke(s->c, &ir, out);
     *is_error = ir.rc != 0;
     av_free(&av);
@@ -964,19 +966,36 @@ static void send_error(server_t *s, jv *id, int notification, int code, const ch
     sb_free(&b);
 }
 static void send_tool(server_t *s, jv *id, int notification, const sbuf *result, int is_error, const inline_img *img) {
+    if (notification) return;
     sbuf b = {0};
-    sb_puts(&b, "{\"content\":[{\"type\":\"text\",\"text\":");
+    begin_response(&b, *id);
+    sb_puts(&b, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
     sb_jstr(&b, result->p, result->n);
     sb_putc(&b, '}');
-    if (img && img->b64) {
-        sb_puts(&b, ",{\"type\":\"image\",\"data\":");
-        sb_jstrz(&b, img->b64);
-        sb_puts(&b, ",\"mimeType\":");
-        sb_jstrz(&b, img->mime[0] ? img->mime : "image/png");
+    if (img->fp) {
+        /* Base64 needs no JSON escaping. Only the final chunk can be padded. */
+        unsigned char raw[3 * 4096];
+        char enc[4 * 4096 + 1];
+        sb_puts(&b, ",{\"type\":\"image\",\"data\":\"");
+        if (fwrite(b.p, 1, b.n, stdout) != b.n) goto failed;
+        sb_reset(&b);
+        for (size_t left = img->bytes; left;) {
+            size_t n = left < sizeof raw ? left : sizeof raw;
+            if (fread(raw, 1, n, img->fp) != n) { is_error = 1; break; }
+            size_t used = b64_encode(raw, n, enc);
+            if (fwrite(enc, 1, used, stdout) != used) goto failed;
+            left -= n;
+        }
+        sb_puts(&b, "\",\"mimeType\":");
+        sb_jstrz(&b, img->mime);
         sb_putc(&b, '}');
     }
-    sb_printf(&b, "],\"isError\":%s}", is_error ? "true" : "false");
-    send_result(s, id, notification, b.p, b.n);
+    sb_printf(&b, "],\"isError\":%s}}", is_error ? "true" : "false");
+    if (write_response(s, &b)) goto failed;
+    sb_free(&b);
+    return;
+failed:
+    log_event(s, "stdout-write-failed", NULL, -1);
     sb_free(&b);
 }
 
@@ -1100,7 +1119,8 @@ static void handle_document(server_t *s, jv doc) {
             send_tool(s, &id, notification, &result, is_error, &img);
             log_event(s, "tool", TOOLS[i].name, is_error);
         }
-        free(img.b64); sb_free(&result); free(tn);
+        if (img.fp) fclose(img.fp);
+        sb_free(&result); free(tn);
     } else {
         send_error(s, &id, notification, -32601, "method not found");
     }

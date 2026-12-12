@@ -173,6 +173,24 @@ sleep 4   # the base is the lowest anonymous memory seen: let the start-up settl
 ok grown-gc 'wait_log "$ST/g.log" "\"ev\":\"grown-gc\"" 20' "no GC pass after 100+ MB of growth: $(tail -n 2 "$ST/g.log")"
 ok grown-gc-no-reclaim '! grep -q "\"ev\":\"reclaim\"" "$ST/g.log"' "a reclaim ran before the quiet wait"
 "$BIN" --session gc stop >/dev/null
+# With default quiet timing, a large first idle GC can also release cold file pages.
+out=$(env -u SLIM_GOV_QUIET_S SLIM_GOV_LOG="$ST/early.log" SLIM_GOV_GC_GROW_MB=128 SLIM_GOV_BUSY_GROW_MB=0 \
+    "$BIN" --session gc --json start --port "$PB" --user-data-dir "$ST/udd-early")
+"$BIN" --session gc open "file://$FX/render.html" >/dev/null
+"$BIN" --session gc eval 'window.gl2 = document.createElement("canvas").getContext("webgl2"); !!gl2' >/dev/null
+sleep 3
+"$BIN" --session gc eval 'window.keep = new Uint8Array(160 << 20).fill(42); keep.length' >/dev/null
+ok initial-reclaim 'wait_log "$ST/early.log" "\"ev\":\"initial-reclaim\"" 8' "no early reclaim after initial growth"
+ok initial-pass 'wait_log "$ST/early.log" "\"ev\":\"pass\",.*\"reclaim\":1" 5'
+gl_ok=$("$BIN" --session gc eval '[g,gl2].every(ctx => {
+    if (!ctx || ctx.isContextLost()) return false;
+    ctx.clearColor(1,0,1,1); ctx.clear(ctx.COLOR_BUFFER_BIT);
+    const p = new Uint8Array(4); ctx.readPixels(0,0,1,1,ctx.RGBA,ctx.UNSIGNED_BYTE,p);
+    return p.join() === "255,0,255,255" && ctx.getError() === ctx.NO_ERROR;
+})')
+ok initial-webgl '[ "$gl_ok" = true ]' "$gl_ok"
+ok initial-state '[ "$("$BIN" --session gc eval "keep[keep.length - 1]")" = 42 ]'
+"$BIN" --session gc stop >/dev/null
 # (c) never idle and grown: collected anyway
 out=$(SLIM_GOV_LOG=$ST/b.log SLIM_GOV_QUIET_S=3600 SLIM_GOV_GC_GROW_MB=0 SLIM_GOV_BUSY_GROW_MB=20 \
     "$BIN" --session gc --json start --port "$PB" --user-data-dir "$ST/udd-y")
