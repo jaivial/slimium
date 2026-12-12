@@ -11,6 +11,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 static int no_args(ctx_t *c, int argc, char **argv, const char *name) {
     if (opt_done(c, &argc, argv)) return -1;
@@ -570,13 +571,26 @@ int cmd_shot(ctx_t *c, int argc, char **argv) {
         sb_free(&x); sb_free(&p);
         if (overlay) qa_overlay_clear(c);
         if (rc) return -1;
-        char *d = NULL; size_t n = 0;
-        if (read_file(dst, &d, &n, (size_t)1 << 30)) return -1;
-        if (dst == tmp) {
-            unlink(tmp);
-            if (fwrite(d, 1, n, stdout) != n) { free(d); return slim_seterr("write stdout failed"); }
+        /* The keeper already wrote the image. Only stdout needs the bytes. */
+        struct stat st;
+        if (stat(dst, &st) || st.st_size < 0) {
+            if (dst == tmp) unlink(tmp);
+            return slim_seterr("cannot stat screenshot %s", dst);
         }
-        free(d);
+        size_t n = (size_t)st.st_size;
+        if (dst == tmp) {
+            FILE *fp = fopen(tmp, "rb");
+            unlink(tmp);
+            if (!fp) return slim_seterr("cannot read screenshot");
+            char buf[16384];
+            size_t len, sent = 0;
+            while ((len = fread(buf, 1, sizeof buf, fp)) > 0) {
+                if (fwrite(buf, 1, len, stdout) != len) break;
+                sent += len;
+            }
+            fclose(fp);
+            if (sent != n) return slim_seterr("screenshot transfer failed");
+        }
         out_s(c, "file", file); out_i(c, "bytes", (long long)n); out_s(c, "format", fmt);
         if (strcmp(file, "-")) out_t(c, "%s\t%ld bytes", file, (long)n);
         return 0;

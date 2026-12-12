@@ -95,7 +95,7 @@ Tool responses have one compact text content block. Its text is a JSON envelope 
 | `wait` | `selector` | `visible`, `gone`, `timeoutMs`, `tab` |
 | `eval` | `expression` | `tab`; awaits promises, returns values by JSON |
 | `text` / `html` | — | `selector`, `tab` |
-| `screenshot` | `path` | `full`, `selector`, `format=png|jpeg|webp`, `quality`, `tab` |
+| `screenshot` | — | `path`, `inline`, `full`, `selector`, `format=png|jpeg|webp`, `quality`, `tab` |
 | `viewport` | width+height or `reset:true` | `scale`, `mobile`, `tab` |
 | `record` | — | `args:string[]` forwarded to merged media command |
 | `profile` | — | `args:string[]` forwarded to merged profile command |
@@ -109,9 +109,11 @@ modules define the actual command syntax. Before those modules exist, calling on
 useful `unknown command` tool error; no MCP source change is needed after merging. Other newly
 registered commands are immediately available through `slim_cli` and `slim_batch`.
 
-`screenshot` writes the requested file and returns `file`, `bytes`, `format`, `width`, and
-`height` for PNG, JPEG, and WebP. It does not return inline base64. Use `slim_cdp` directly if an
-inline DevTools response is explicitly required.
+`screenshot` returns `file`, `bytes`, `format`, `width` and `height` for PNG, JPEG and WebP.
+With a `path`, set `inline: true` to also receive an MCP image block. Without a path, the image
+is inline by default and the temporary file is removed. Inline delivery streams base64 in
+12 KiB input chunks within one JSON-RPC response. For images larger than 12 MiB, specify
+a path to keep the file as only metadata is returned.
 
 ### Generic-tool safety
 

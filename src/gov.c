@@ -942,6 +942,10 @@ int slim_gov_run(slim_gov_cfg *cfg) {
      * since: a tab that closes lowers it). What has grown above it is what a pass could give back. */
     long anon_base = -1;
     const int can_gc = cfg->port >= 0 && cfg->gc;
+    /* After a large initial load, only the first idle GC can bring the
+     * file reclaim forward. An explicit quiet period always wins. */
+    const int early_files = !getenv("SLIM_GOV_QUIET_S") && !cfg->hibernate &&
+                            cfg->reclaim_s > 0 && cfg->grow_mb > 0;
     /* quiet_since: when the last real activity ended. A stretch of CPU above idle_cpu is real
      * once it adds up to REAL_MS (burst); Chromium's own blips (a timer, a poll of a hidden
      * page) are not, and must not restart the quiet wait: measured, a 6 % blip after 25 s of
@@ -1016,8 +1020,23 @@ int slim_gov_run(slim_gov_cfg *cfg) {
         do_pass(g, &r, gc, gc && quiet, rec, 0);
         if (gc && !quiet) { ev_new(g, &e, "grown-gc"); ev_kb(&e, "anon_growth", grew); ev_end(g, &e); }
         if (gc) {
+            int first_gc = !last_gc;
             busy_gc = 0; last_gc = now_ms(); anon_base = tree_anon_kb(g);
             if (cfg->hibernate > 0 && !r.hibernated) hib_retry = now_ms() + 2000;
+            if (early_files && first_gc && !quiet && !last_reclaim && grew >= 128L * 1024 &&
+                r.tabs_gc > 0 && !g->reclaim_off && !g_stop) {
+                /* Discard the CPU cost of GC, then check for work that arrived
+                 * during the next half second. Skip reclaim if activity resumes. */
+                pump(g, 350);
+                sample_cpu(g, &tprev);
+                pump(g, 500);
+                if (!g_stop && alive_as(cfg->root, cfg->root_start) &&
+                    sample_cpu(g, &tprev) < cfg->idle_cpu) {
+                    ev_new(g, &e, "initial-reclaim"); ev_kb(&e, "anon_growth", grew); ev_end(g, &e);
+                    do_pass(g, &r, 0, 0, 1, 0);
+                    rec = 1;
+                }
+            }
         }
         if (rec) {
             last_reclaim = now_ms(); record_libs(g);

@@ -254,6 +254,9 @@ int hold_spawn(const char *session, int wait_ms) {
         setsid();
         signal(SIGHUP, SIG_IGN);
         closefrom(3);
+        /* glibc raises its mmap threshold after a large free. Keep successive
+         * CDP screenshots out of the long-lived keeper's heap. */
+        setenv("MALLOC_MMAP_THRESHOLD_", "131072", 0);
         char *av[] = {"slimium", "__hold", "--session", (char *)session, NULL};
         execv(self, av);
         _exit(127);

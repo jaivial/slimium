@@ -206,3 +206,42 @@ pixels appeared in the 8 and 12 MiB trials.
 Run `tests/webgl_ram.sh` with jq and Chrome Headless Shell installed. It keeps
 both WebGL versions alive through a pressure pass and checks readPixels,
 PNG equality, scoped access, switching and visibility exclusions.
+
+### Second pass against dcea186
+
+Four sequential pairs used the five-tab MCP sequence above with fresh profiles.
+Pair order alternated. The sampler counted the server, keeper, governor and
+Chromium tree once each. Values are medians across runs of each window's
+median PSS, with time measured from the final capture and tab check.
+
+| Whole session, MiB | dcea186 | Second pass |
+| --- | ---: | ---: |
+| Sampled peak through 8 s | 417.2 | 416.8 |
+| 3–8 s | 415.4 | 375.0 |
+| 8–10 s | 415.4 | 374.3 |
+| 17–20 s, one extended pair | 361.3 | 359.7 |
+
+The first large idle GC can now advance file reclaim (see GOVERNOR.md).
+The benefit depends on timing. In one run the 3–8 s median was still
+413.0 MiB. By 8–10 s all four runs were between 371.8 and 375.7 MiB.
+The extended pair converged after both builds had reclaimed file pages.
+PSS depends on sharing with other browsers. At 8 s, `slimium mem` also
+reported a decline in the browser tree's median isolated footprint from
+479.9 to 439.7 MiB. Resident file pages accounted for 39.0 MiB of the
+difference. All 32 images from tabs 2–5 matched byte for byte.
+
+A separate stress test captured a deterministic 1920 × 1080 noise canvas
+four times, once to a file and three times to both file and inline MCP
+image. Each PNG was 6,241,170 bytes. Two trials per build used Linux
+`/proc/PID/status` (VmHWM for peak RSS and VmRSS after the fourth image).
+
+| Process, MiB | dcea186 | Second pass |
+| --- | ---: | ---: |
+| MCP peak RSS | 31.8–32.3 | 2.7 |
+| Keeper final RSS | 18.4–18.6 | 2.6–2.8 |
+
+Slimium reads dimensions from image headers and streams inline responses.
+The keeper defaults to a 128 KiB glibc mmap threshold so freed large CDP
+buffers can return to the OS. An existing `MALLOC_MMAP_THRESHOLD_` takes
+precedence. Other allocators may ignore this setting. The MCP tests cover
+large files, all three image encodings, and byte equality over stdout.

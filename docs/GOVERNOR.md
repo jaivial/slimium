@@ -70,12 +70,12 @@ Nothing is written to stdout or stderr. With `SLIM_GOV=0` the wrapper is exactly
   crashpad handler (`--crashpad-handler-pid=N` on a zygote's command line), which is reparented
   to the user's systemd but lives in our scope, and its self-monitor (same parent, same cgroup,
   started within 1 s). Each tick reads only `/proc/PID/stat` of the known pids.
-- **Idle** = tree CPU < `SLIM_GOV_IDLE_CPU` (5 % of one core) for `SLIM_GOV_IDLE_MS` (5000).
+- **Idle** = tree CPU < `SLIM_GOV_IDLE_CPU` (5 % of one core) for `SLIM_GOV_IDLE_MS` (3000).
   CPU spent above the threshold accumulates as "busy". Only real activity (>= `SLIM_GOV_BUSY_MS`
   = 1000 ms of tree CPU, e.g. a cu action) re-arms the GC pass. Chromium's own idle blips
   (timers, refaults after a reclaim: 6-13 % for a second) do not, which otherwise caused a full
   GC pass every 30 s. A 2-3 s grace period after each of our passes ignores the CPU they cause.
-- **Quiet** (since 0.3.2) = `SLIM_GOV_QUIET_S` (30) seconds since the last *real activity*: a
+- **Quiet** (since 0.3.2) = `SLIM_GOV_QUIET_S` (10) seconds since the last *real activity*: a
   stretch above the idle threshold that adds up to 500 ms of CPU. Measured, an idle browser with
   three parked tabs that poll makes stretches of 50-290 ms; a navigation, a scroll or a capture
   with what follows it, 500 ms and more. The GC pass and the reclaim wait for quiet, not just
@@ -92,23 +92,30 @@ Nothing is written to stdout or stderr. With `SLIM_GOV=0` the wrapper is exactly
   hibernation).
   **Growth does not wait** (since 0.3.2). The governor follows the tree's anonymous memory (sum
   of `RssAnon`) against its level right after the last GC pass (or the lowest seen since):
-  - grown by `SLIM_GOV_GC_GROW_MB` (256) and idle: a GC pass at once, without the quiet wait and
-    without a reclaim (event `grown-gc`);
-  - grown by `SLIM_GOV_BUSY_GROW_MB` (1024) and **not idle**: a GC pass anyway, at most every
+  - grown by `SLIM_GOV_GC_GROW_MB` (64) while idle triggers GC before the quiet wait
+    ends (event `grown-gc`);
+  - grown by `SLIM_GOV_BUSY_GROW_MB` (256) and **not idle**: a GC pass anyway, at most every
     10 s (event `busy-gc`). A browser that is never idle (a page animating in front, a run of
     navigations) was never collected at all: 90 s of navigations of a development build, one a
     second, took the renderer from 0.4 to 3.2 GB (scope peak 3949 MB) with no pass; with this,
     four passes, the renderer between 0.5 and 1.1 GB, peak 1959 MB, and no fewer navigations.
   `0` turns either off.
-- **(b) Reclaim, once quiet**: on a later tick than the GC pass (after the grace period), then every
-  `SLIM_GOV_RECLAIM_S` (30 s). It runs **sooner** once the mapped file pages (`memory.stat
+- **First large load**. When the first GC is an idle `grown-gc` after at least 128 MiB of
+  anonymous growth and it collects at least one tab, the governor can advance the first
+  file reclaim. It lets GC settle for 350 ms and checks for another 500 ms of low CPU.
+  Event `initial-reclaim` records the attempt. The usual cgroup ownership and file-only
+  checks apply. The next command may have to read code back sooner. Setting
+  `SLIM_GOV_QUIET_S` explicitly, enabling hibernation or disabling adaptive reclaim
+  prevents this early attempt.
+- **(b) Regular reclaim, once quiet**: on a later tick than the GC pass (after the grace period), then every
+  `SLIM_GOV_RECLAIM_S` (20 s). It runs **sooner** once the mapped file pages (`memory.stat
   file_mapped`) of the cgroups reclaimed last time grew by `SLIM_GOV_RECLAIM_GROW_MB` (24),
   but never more often than every `SLIM_GOV_RECLAIM_MIN_S` (5 s). The trigger deliberately does
   not watch `file`: most of what comes back after a reclaim is readahead around refaults, which
   is charged but unmapped. A first version that watched `file` reclaimed every 5 s (88 reclaims
   in 4 min) for about the same iso.
   **Back-off** (since 0.3.2): a reclaim that no real activity called for doubles both waits for
-  the next one, up to `SLIM_GOV_RECLAIM_BACK_MAX` (64) times; real activity resets it. Evicting
+  the next one, up to `SLIM_GOV_RECLAIM_BACK_MAX` (8) times; real activity resets it. Evicting
   the engine's code pays when it stays out. A browser with a tab that polls touches it again at
   once and it is read back from disk: three parked tabs of that kind, 90 s, nobody using the
   browser, cost 1666 MB of disk reads and 1280 major faults to hold 180 MB of page cache instead
@@ -145,8 +152,7 @@ Nothing is written to stdout or stderr. With `SLIM_GOV=0` the wrapper is exactly
   logs it as `restore ... "by":"client"`.
 
 Events are written as JSON lines to `SLIM_GOV_LOG` (start, idle, active, pass, reclaim, grown,
-grown-gc, busy-gc,
-skip-foreign, skip-no-reclaim, hibernate, restore, no-cdp, exit). `SLIM_GOV_MEASURE=1` adds iso
+grown-gc, busy-gc, initial-reclaim, skip-foreign, skip-no-reclaim, hibernate, restore, no-cdp, exit). `SLIM_GOV_MEASURE=1` adds iso
 before/after each pass (two pagemap scans of the tree, ~50-100 ms; off by default).
 
 ## CLI
@@ -162,10 +168,12 @@ Foreground mode prints the events (text, or JSON with `--json`) until the browse
 
 ## Tests
 
-`tests/gov.sh` (in `make test`, also `make test-gov`; CDP 9440-9442, temp profiles/state): 58 checks.
-When a pass runs: idle but not quiet and nothing grown, none; grown by more than
-`SLIM_GOV_GC_GROW_MB` and idle, a `grown-gc` pass and no reclaim; grown and kept busy by a page
-that spins, a `busy-gc` pass with no idle period in between.
+`tests/gov.sh` runs in `make test` and `make test-gov` with temporary profiles and CDP ports
+9440–9442. It checks idle and busy growth triggers, verifies that an explicit quiet period
+defers reclaim, and exercises the first large load with the default quiet period. After
+`initial-reclaim` it reads pixels from the original WebGL 1 and 2 contexts and checks a
+JavaScript allocation for its original data.
+
 Session start spawns a detached governor (not a child of the browser; command line without
 `--remote-debugging-port`), status/mem show iso and the governor pid, and the zygotes run in
 `slimium-PID-*.scope`. A concurrent second browser (the wrapper) gets a different engine copy. A
