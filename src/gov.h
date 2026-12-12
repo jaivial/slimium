@@ -53,6 +53,9 @@ typedef struct {
     long ms;              /* duration of the pass */
 } slim_gov_pass;
 
+/* Shared exclusions for hibernation and headless window minimization. */
+int slim_pinned_url(const char *url);
+
 /* Defaults from the SLIM_GOV_* environment. */
 void slim_gov_defaults(slim_gov_cfg *g);
 /* Govern until the root process exits (or SIGINT/SIGTERM). Returns 0. */

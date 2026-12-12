@@ -230,7 +230,7 @@ int cmd_open(ctx_t *c, int argc, char **argv) {
     char *tid = json_get_str(res, "targetId");
     free(resp);
     if (!tid) return slim_seterr("Target.createTarget: no targetId");
-    r = ctx_attach(c, tid);
+    r = ctx_attach(c, tid, bg);
     out_s(c, "id", tid);
     if (r) { free(tid); return -1; }
     if (argc == 1) {
@@ -285,7 +285,7 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
         if (!still) break;
     }
     if (c->tid && !strcmp(c->tid, tid)) {
-        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL;
+        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0;
         c->page_on = c->net_on = c->rt_on = 0;
         cdp_flush(&c->cdp, "*", NULL);
     }
@@ -305,7 +305,7 @@ int cmd_switch(ctx_t *c, int argc, char **argv) {
     sb_puts(&p, "{\"targetId\":"); sb_jstrz(&p, tid); sb_putc(&p, '}');
     int r = ctx_call(c, 0, "Target.activateTarget", p.p, NULL, NULL);
     sb_free(&p);
-    if (!r) r = ctx_attach(c, tid);
+    if (!r) r = ctx_attach(c, tid, 0);
     if (!r) r = cdp_call(&c->cdp, c->sid, "Page.bringToFront", NULL, c->timeout, NULL, NULL); /* make it visible */
     if (!r) { out_s(c, "id", tid); out_t(c, "%s\t", tid); out_page(c); }
     free(tid);
@@ -801,7 +801,7 @@ int cmd_context_close(ctx_t *c, int argc, char **argv) {
     if (!r) qa_context_forget(c, argv[0]);
     free(resolved);
     if (r) return -1;
-    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->page_on = c->net_on = c->rt_on = 0; }
+    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0; c->page_on = c->net_on = c->rt_on = 0; }
     out_s(c, "context", argv[0]); out_t(c, "closed context %s", argv[0]);
     return 0;
 }

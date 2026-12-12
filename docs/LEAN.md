@@ -161,3 +161,48 @@ touched. MCP: `seo_audit` with `mode: audit|robots|crawl`.
 What stays in cu: the encrypted credential vault and its login web form, OTP requests sent to a
 person by link and QR capture of a setup code, location-aware SERPs (`cu serp --geo`), the
 headful-on-Xvfb launch that avoids Cloudflare's headless challenge, and the live viewer.
+
+## Background windows and WebGL
+
+Chrome Headless Shell assigns a separate window to each page. On this engine,
+opening a new tab can leave every earlier tab visible. On foreground changes
+Slimium now restores the next window and minimizes the previous one. Chromium
+can release its compositor buffers while the page retains its DOM, JavaScript,
+navigation history and GL contexts. A scoped `--tab` command temporarily restores
+a minimized window. The same code serves CLI and MCP calls.
+
+This applies to owned shell sessions using balanced or max. It skips named user
+profiles, attached or stateless sessions, full browsers, explicit background
+opens and the governor's pinned URLs (including figma.com/design by default).
+Other CDP clients driving targets directly do not run this logic. Hidden pages
+receive visibility events. Chromium may throttle timers and pause animation
+frames. Set `SLIM_KEEP_BG_FLAGS=1` for the whole client session if every window
+needs continuous foreground rendering. For selected URLs use
+`SLIMIUM_PINNED_ORIGINS`, which replaces the default comma-separated list.
+
+### Five-tab comparison against 5a91807
+
+Linux, Chrome Headless Shell, balanced, 1280 × 720, fresh profiles, grscup.com.
+Two runs per build per interface, with the order reversed on the second pair.
+All five tabs stayed open. The CLI and MCP trials overlapped, so the shared
+portion of PSS can vary. Compare builds within each row only.
+
+| Measurement in MiB | Main | Branch | Reduction |
+| --- | ---: | ---: | ---: |
+| CLI browser tree, isolated footprint | 580.7 | 498.5 | 14.1% |
+| CLI browser tree, shared memory component | 163.7 | 85.9 | 47.5% |
+| MCP and browser helpers, median PSS | 390.3 | 377.8 | 3.2% |
+
+The CLI sequence used nav then four opens with DOM wait, a two-second delay,
+shot and mem for each page, then mem after four seconds before manual GC.
+The MCP sequence navigated the initial tab by ID and opened four more with
+load wait. It saved screenshots by ID after two seconds, checked the five
+targets, and sampled PSS every 100 ms for five seconds after a three-second
+settle. The table averages the two readings or medians. These short runs
+measure one site. Intro timing varied on the first tab. All captures on tabs
+2–5 matched byte for byte. A fixed GPU memory cap was rejected after missing
+pixels appeared in the 8 and 12 MiB trials.
+
+Run `tests/webgl_ram.sh` with jq and Chrome Headless Shell installed. It keeps
+both WebGL versions alive through a pressure pass and checks readPixels,
+PNG equality, scoped access, switching and visibility exclusions.

@@ -1,5 +1,6 @@
 /* Context, option parsing, output and connection helpers shared by commands. */
 #include "cmd.h"
+#include "gov.h"
 #include "hold.h"
 #include "interact.h"
 #include "qa.h"
@@ -294,7 +295,91 @@ int ctx_browser(ctx_t *c) {
     return 0;
 }
 
+/* Headless shell gives each target its own visible window. Unlike desktop
+ * Chrome, switching targets does not hide the old one. Let Chromium evict
+ * its compositor tiles, without discarding the document or freezing JS.
+ * Never minimize a shared window, a pinned page or a user-owned browser. */
+static long long shell_window(ctx_t *c, const char *tid, long long foreground, int *restored) {
+    int hide = foreground >= 0;
+    sbuf p = {0};
+    sb_puts(&p, "{\"targetId\":"); sb_jstrz(&p, tid); sb_putc(&p, '}');
+    char *raw; jv res, id;
+    long long window = -1;
+    int ms = c->timeout < 1000 ? c->timeout : 1000;
+    if (hide) {
+        if (cdp_call(&c->cdp, NULL, "Target.getTargetInfo", p.p, ms, &raw, &res)) goto done;
+        char *url = json_get_str(res, "targetInfo.url");
+        int skip = !url || slim_pinned_url(url);
+        free(url); free(raw);
+        if (skip) goto done;
+    }
+    if (!cdp_call(&c->cdp, NULL, "Browser.getWindowForTarget", p.p, ms, &raw, &res)) {
+        if (json_get(res, "windowId", &id)) window = json_int(id, -1);
+        int change = json_streq_path(res, "bounds.windowState", hide ? "normal" : "minimized");
+        free(raw);
+        if (change && window >= 0 && window != foreground) {
+            sb_reset(&p);
+            sb_printf(&p, "{\"windowId\":%lld,\"bounds\":{\"windowState\":\"%s\"}}",
+                      window, hide ? "minimized" : "normal");
+            if (cdp_call(&c->cdp, NULL, "Browser.setWindowBounds", p.p, ms, NULL, NULL))
+                window = -1;
+            else if (restored) *restored = 1;
+        }
+    }
+done:
+    sb_free(&p);
+    return window;
+}
+
+static void shell_focus(ctx_t *c, const char *tid, int change_current) {
+    if (!c->have_st || c->port || c->st.attached || c->st.user || !c->st.headless ||
+        !c->st.engine || !c->st.profile || !strcmp(c->st.profile, "off") ||
+        !strcmp(c->st.profile, "0")) return;
+    const char *keep = getenv("SLIM_KEEP_BG_FLAGS");
+    if (keep && !strcmp(keep, "1")) return;
+    const char *exe = path_base(c->st.engine);
+    if (!strstr(exe, "headless-shell") && !strstr(exe, "headless_shell")) return;
+    const char *old = c->st.target;
+    /* A --tab override can address a minimized target without switching.
+     * Only change the previous window when the caller moves the cursor. */
+    int temporary = c->tab && old && strcmp(old, tid);
+    long long window = shell_window(c, tid, -1, temporary ? &c->reminimize : NULL);
+    if (window < 0 || !change_current || (old && !strcmp(old, tid))) return;
+    if (old) {
+        shell_window(c, old, window, NULL);
+    } else if (!ctx_agent_active(c)) {
+        /* MCP may have navigated the initial tab by ID, without setting a
+         * current target. Only infer the previous tab when unambiguous. */
+        char *raw, *other = NULL;
+        jv arr, item;
+        size_t pos = 0;
+        if (ctx_targets(c, &raw, &arr)) return;
+        while (json_next(arr, &pos, NULL, &item)) {
+            if (!json_streq_path(item, "type", "page") || json_streq_path(item, "targetId", tid)) continue;
+            if (other) { free(other); other = NULL; break; }
+            other = json_get_str(item, "targetId");
+        }
+        free(raw);
+        if (other) shell_window(c, other, window, NULL);
+        free(other);
+    }
+}
+
+/* A scoped --tab command should not leave every inspected tab visible.
+ * Do not undo a concurrent switch to this tab in the same session. */
+static void shell_release(ctx_t *c) {
+    if (!c->reminimize) return;
+    c->reminimize = 0;
+    if (!c->tid || !c->connected || !c->cdp.open) return;
+    slim_state disk;
+    if (state_load(c->session, &disk)) return;
+    int selected = disk.target && !strcmp(disk.target, c->tid);
+    state_free(&disk);
+    if (!selected) shell_window(c, c->tid, 0, NULL);
+}
+
 void ctx_reset_page(ctx_t *c) {
+    shell_release(c);
     if (c->sid && c->connected) cdp_detach(&c->cdp, c->sid, 2000);
     free(c->sid); c->sid = NULL;
     free(c->tid); c->tid = NULL;
@@ -302,6 +387,7 @@ void ctx_reset_page(ctx_t *c) {
 }
 
 void ctx_disconnect(ctx_t *c) {
+    shell_release(c);
     free(c->sid); c->sid = NULL;
     free(c->tid); c->tid = NULL;
     c->page_on = c->net_on = c->rt_on = 0;
@@ -492,6 +578,8 @@ int ctx_page(ctx_t *c) {
         }
     }
     c->tid = want;
+    if (!c->st.target || strcmp(c->st.target, want))
+        shell_focus(c, want, !c->tab && !c->context);
     if (!c->tab && !c->context) ctx_set_target(c, want);
     if (apply_emulation(c)) return -1;
     /* A tab hibernated by the governor: bring it back synchronously, before the command reads
@@ -623,7 +711,7 @@ static void js_sel(sbuf *b, const char *sel, const char *body, int must) {
 void js_el(sbuf *b, const char *sel, const char *body) { js_sel(b, sel, body, 1); }
 void js_find(sbuf *b, const char *sel, const char *body) { js_sel(b, sel, body, 0); }
 
-int ctx_attach(ctx_t *c, const char *tid) {
+int ctx_attach(ctx_t *c, const char *tid, int background) {
     if (ctx_browser(c)) return -1;
     char *sid;
     if (cdp_attach(&c->cdp, tid, c->timeout, &sid)) return -1;
@@ -631,6 +719,7 @@ int ctx_attach(ctx_t *c, const char *tid) {
     c->sid = sid;
     c->tid = xstrdup(tid);
     c->tab = NULL;
+    if (!background) shell_focus(c, tid, 1);
     ctx_set_target(c, tid);
     return apply_emulation(c);
 }

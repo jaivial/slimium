@@ -22,6 +22,7 @@ typedef struct ctx {
     cdp_t cdp; int connected;
     char *tid, *sid;   /* current target + flatten session */
     int page_on, net_on, rt_on;
+    int reminimize;   /* scoped --tab access to a minimized shell window */
     /* emulation keeper: validated pid (0 none), hold_none: none available for this process;
      * bu_accept: accept beforeunload in this session (no keeper); allow_dialog: skip pending check */
     int hold_pid, hold_none, bu_accept, allow_dialog;
@@ -78,7 +79,7 @@ int proc_has_arg(int pid, const char *arg, int *is_child);
 void js_el(sbuf *b, const char *sel, const char *body); /* (function(){...e=find(sel)...body})() */
 void js_find(sbuf *b, const char *sel, const char *body); /* same, e may be null */
 void js_str(sbuf *b, const char *s);
-int ctx_attach(ctx_t *c, const char *tid); /* attach + make current tab */
+int ctx_attach(ctx_t *c, const char *tid, int background); /* attach + make current tab */
 int ctx_state_reload(ctx_t *c);  /* re-read the session state (before changing it) */
 /* After changing c->st emulation fields: bump+save the generation, let the keeper apply it (or
  * apply in this session without one). */

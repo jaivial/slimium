@@ -192,6 +192,13 @@ the low-memory profile merged into the given argv — a drop-in browser for cu: 
 
 `--version` is passed through unchanged (engine's version line on stdout, no profile flags, no governor).
 
+### Headless background tabs
+
+In balanced and max, foreground tab changes let Chrome Headless Shell free
+background compositor buffers. WebGL stays enabled. Hidden pages can pause
+animation frames. Set `SLIM_KEEP_BG_FLAGS=1` throughout a session for continuous
+background rendering. See [measurements and exclusions](docs/LEAN.md#background-windows-and-webgl).
+
 ### Memory governor
 
 By default `slimium-chrome` and `slimium start` keep the engine's pid but run it in its own systemd
