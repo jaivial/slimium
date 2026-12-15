@@ -23,6 +23,7 @@ typedef struct ctx {
     char *tid, *sid;   /* current target + flatten session */
     int page_on, net_on, rt_on;
     int reminimize;   /* scoped --tab access to a minimized shell window */
+    int tab_scoped;   /* current tid/sid came from a scoped --tab override */
     /* emulation keeper: validated pid (0 none), hold_none: none available for this process;
      * bu_accept: accept beforeunload in this session (no keeper); allow_dialog: skip pending check */
     int hold_pid, hold_none, bu_accept, allow_dialog;

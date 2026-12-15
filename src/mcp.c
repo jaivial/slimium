@@ -767,9 +767,13 @@ static void invoke_argv(server_t *s, char **args, int argc, int in_batch, invoke
 
     int mode_change = !same_str(session, s->session) || port != s->port;
     if (mode_change && !tab_given) tab = NULL;
-    int tab_change = !same_str(tab, c->tab) || context != NULL || new_tab;
+    int scoped_match = !mode_change && !context && !new_tab && tab_given &&
+                       c->sid && c->tid && !strcasecmp(c->tid, tab);
+    int reset_before = !mode_change && (
+        context != NULL || new_tab ||
+        (!scoped_match && (!same_str(tab, c->tab) || c->tab_scoped)));
     if (mode_change) clear_context(c);
-    else if (tab_change && c->tid) ctx_reset_page(c);
+    else if (reset_before && c->tid) ctx_reset_page(c);
     c->session = session; c->port = port; c->tab = tab;
     c->context = context; c->new_tab = new_tab;
     c->timeout = timeout; c->timeout_set = timeout != s->timeout || s->timeout_set;
@@ -783,7 +787,15 @@ static void invoke_argv(server_t *s, char **args, int argc, int in_batch, invoke
         clear_context(c);
         c->session = s->session; c->port = s->port; c->tab = s->tab;
     } else {
-        if ((tab_change || c->tab != tab) && c->tid) ctx_reset_page(c);
+        int keep_scoped = !ir->rc && !context && !new_tab && !c->reminimize &&
+                          c->sid && c->tid && tab_given && c->tab == tab &&
+                          !strcasecmp(c->tid, tab);
+        if (keep_scoped) {
+            c->tab_scoped = 1;
+        } else {
+            int tab_diff = !same_str(tab, s->tab) || context != NULL || new_tab;
+            if ((tab_diff || c->tab != tab) && c->tid) ctx_reset_page(c);
+        }
         c->tab = s->tab;
     }
     c->context = NULL; c->new_tab = 0;

@@ -286,7 +286,7 @@ int cmd_close(ctx_t *c, int argc, char **argv) {
         if (!still) break;
     }
     if (c->tid && !strcmp(c->tid, tid)) {
-        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0;
+        free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0; c->tab_scoped = 0;
         c->page_on = c->net_on = c->rt_on = 0;
         cdp_flush(&c->cdp, "*", NULL);
     }
@@ -815,7 +815,7 @@ int cmd_context_close(ctx_t *c, int argc, char **argv) {
     if (!r) qa_context_forget(c, argv[0]);
     free(resolved);
     if (r) return -1;
-    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0; c->page_on = c->net_on = c->rt_on = 0; }
+    if (c->sid) { free(c->sid); c->sid = NULL; free(c->tid); c->tid = NULL; c->reminimize = 0; c->tab_scoped = 0; c->page_on = c->net_on = c->rt_on = 0; }
     out_s(c, "context", argv[0]); out_t(c, "closed context %s", argv[0]);
     return 0;
 }

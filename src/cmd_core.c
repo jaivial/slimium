@@ -334,7 +334,8 @@ done:
 static void shell_focus(ctx_t *c, const char *tid, int change_current) {
     if (!c->have_st || c->port || c->st.attached || c->st.user || !c->st.headless ||
         !c->st.engine || !c->st.profile || !strcmp(c->st.profile, "off") ||
-        !strcmp(c->st.profile, "0")) return;
+        !strcmp(c->st.profile, "0") || !strcmp(c->st.profile, "speed") ||
+        !strcmp(c->st.profile, "3")) return;
     const char *keep = getenv("SLIM_KEEP_BG_FLAGS");
     if (keep && !strcmp(keep, "1")) return;
     const char *exe = path_base(c->st.engine);
@@ -384,6 +385,7 @@ void ctx_reset_page(ctx_t *c) {
     free(c->sid); c->sid = NULL;
     free(c->tid); c->tid = NULL;
     c->page_on = c->net_on = c->rt_on = 0;
+    c->tab_scoped = 0;
 }
 
 void ctx_disconnect(ctx_t *c) {
@@ -391,6 +393,7 @@ void ctx_disconnect(ctx_t *c) {
     free(c->sid); c->sid = NULL;
     free(c->tid); c->tid = NULL;
     c->page_on = c->net_on = c->rt_on = 0;
+    c->tab_scoped = 0;
     if (c->connected) cdp_close(&c->cdp);
     c->connected = 0;
 }
@@ -515,6 +518,13 @@ int emu_commit(ctx_t *c) {
     return emu_apply_sync(c, 1);
 }
 
+static int is_target_id(const char *s) {
+    if (!s) return 0;
+    size_t n = 0;
+    for (; s[n]; n++) if (!isxdigit((unsigned char)s[n])) return 0;
+    return n == 32;
+}
+
 int ctx_page(ctx_t *c) {
     if (c->sid) return 0;
     if (ctx_browser(c)) return -1;
@@ -554,9 +564,12 @@ int ctx_page(ctx_t *c) {
         /* A new agent, or one whose tab is gone, gets a fresh tab of its own instead of
          * whatever page the browser lists first (another agent's). */
         int agent = ctx_agent_active(c) && !c->tab;
-        if (c->tab) { if (ctx_resolve_target(c, c->tab, &want)) return -1; }
-        else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
-        if (want && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
+        if (c->tab) {
+            if (is_target_id(c->tab) && cdp_attach(&c->cdp, c->tab, c->timeout, &c->sid) == 0)
+                want = xstrdup(c->tab);
+            else if (ctx_resolve_target(c, c->tab, &want)) return -1;
+        } else if (c->have_st && c->st.target) want = xstrdup(c->st.target);
+        if (want && !c->sid && cdp_attach(&c->cdp, want, c->timeout, &c->sid)) {
             if (c->tab) { free(want); return -1; }
             free(want); want = NULL; /* stale current tab: fall back */
         }
