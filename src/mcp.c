@@ -41,7 +41,7 @@ typedef struct {
 
 static const prop_def P_START[] = {
     P("port","{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535}",0),
-    P("profile","{\"type\":\"string\",\"enum\":[\"off\",\"balanced\",\"max\"]}",0),
+    P("profile","{\"type\":\"string\",\"enum\":[\"off\",\"balanced\",\"max\",\"speed\"]}",0),
     P("userDataDir",S_STR,0), P("headful",S_BOOL,0),
     P("window","{\"type\":\"string\",\"pattern\":\"^[0-9]+x[0-9]+$\"}",0),
     P("noGovernor",S_BOOL,0), P("engine",S_STR,0), P("xvfb",S_BOOL,0),
@@ -354,7 +354,7 @@ static int put_ctx_prefix(argv_t *av, jv args) {
 }
 
 static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const char *shot_tmp_path) {
-    static const char *const profiles[] = {"off","balanced","max",NULL};
+    static const char *const profiles[] = {"off","balanced","max","speed",NULL};
     static const char *const waits[] = {"load","dom","none",NULL};
     static const char *const formats[] = {"png","jpeg","webp",NULL};
     static const char *const targets[] = {"auto","browser","page",NULL};

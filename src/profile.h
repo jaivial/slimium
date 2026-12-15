@@ -3,9 +3,9 @@
 #include <stddef.h>
 
 /* Memory profile levels. */
-enum { SLIM_PROFILE_OFF = 0, SLIM_PROFILE_BALANCED = 1, SLIM_PROFILE_MAX = 2 };
+enum { SLIM_PROFILE_OFF = 0, SLIM_PROFILE_BALANCED = 1, SLIM_PROFILE_MAX = 2, SLIM_PROFILE_SPEED = 3 };
 
-/* Parse "off" | "balanced" | "max" (or "0".."2"); returns -1 on error. */
+/* Parse "off" | "balanced" | "max" | "speed" (or "0".."3"); returns -1 on error. */
 int slim_profile_parse(const char *s);
 
 /* NULL-terminated list of Chromium switches for a level. Static storage. */

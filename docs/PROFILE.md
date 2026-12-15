@@ -21,6 +21,12 @@ engine's file pages, which makes PSS swing by ±40 MB between identical runs.
 | balanced | all safe switches below except `--lite-mode` | 766-775 MB without the governor (643-647 with lite-mode) | 0.84x (0.70x) |
 | max | balanced + `--lite-mode` + PartitionAlloc hardening off | 633-686 MB (bimodal; -14 MB vs balanced+lite in the same mode, ABAB) | 0.69x (low mode) |
 
+`speed` is the opposite trade, for one heavy application tab: it keeps the removed helpers and background
+services, uses a 64 MB young generation, default raster threads and caches, and one process per tab. Measured in an arm64 container with
+chromium-headless-shell, on a synthetic page that retains 400k objects and allocates heavily: 1.6-1.9 s -> 0.9-1.0 s; the same job in two
+tabs at once: 3.3 s -> 1.1 s. Its memory was not measured; expect more than balanced.
+
+
 **2026-11-05 (gov track): `--lite-mode` moved from balanced to max.** With the memory governor
 (docs/GOVERNOR.md), which reclaims the engine's file pages while idle, lite-mode bought nothing
 measurable through cu (steady median 274 vs 275 MB on the cu 13-tab flow). It still costs CPU-bound

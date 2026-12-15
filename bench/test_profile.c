@@ -228,7 +228,18 @@ int main(void) {
         CHECK(count_prefix(o, "--renderer-process-limit") + count_prefix(o, "-renderer-process-limit") == 1);
         free(o);
     }
+    /* speed: no CPU-for-memory switches, one process per tab, the caller's GL choice kept. */
+    {
+        char *a[] = {"--use-angle=swiftshader", "--js-flags=--expose-gc"};
+        char **o = slim_profile_merge_argv(SLIM_PROFILE_SPEED, chrome, 2, a);
+        CHECK(in_list(o, "--js-flags=", "--max-semi-space-size=64", ' ') == 1);
+        CHECK(in_list(o, "--js-flags=", "--expose-gc", ' ') == 1);
+        CHECK(count_prefix(o, "--renderer-process-limit") == 0 && count_prefix(o, "--num-raster-threads") == 0);
+        CHECK(index_of(o, "--use-angle=swiftshader") > 0 && index_of(o, "--disable-extensions") > 0);
+        free(o);
+    }
     /* Parse. */
+    CHECK(slim_profile_parse("speed") == 3 && slim_profile_parse("3") == 3);
     CHECK(slim_profile_parse("off") == 0 && slim_profile_parse("balanced") == 1 && slim_profile_parse("max") == 2);
     CHECK(slim_profile_parse("2") == 2 && slim_profile_parse("x") == -1 && slim_profile_parse(NULL) == -1);
 

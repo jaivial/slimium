@@ -80,17 +80,32 @@ static const char *const max_[] = {
     SLIM_JS_MAX,
     NULL};
 
+/* speed = the same removed helpers and background services, without the switches that trade CPU for
+ * memory: for one heavy application tab (Figma holds a ~3 GB heap, where a 1 MB young generation
+ * makes V8 collect constantly). Renderers are not shared, so a second tab runs on its own core;
+ * raster threads follow the machine. */
+static const char *const speed[] = {
+    "--disable-component-extensions-with-background-pages", "--disable-extensions",
+    "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+    "--disable-sync", "--disable-breakpad", "--mute-audio", "--no-first-run",
+    "--disable-features=" SLIM_DISABLE,
+    "--enable-features=NetworkServiceInProcess2",
+    "--js-flags=--max-semi-space-size=64",
+    NULL};
+
 int slim_profile_parse(const char *s) {
     if (!s) return -1;
     if (!strcmp(s, "off") || !strcmp(s, "0")) return SLIM_PROFILE_OFF;
     if (!strcmp(s, "balanced") || !strcmp(s, "1")) return SLIM_PROFILE_BALANCED;
     if (!strcmp(s, "max") || !strcmp(s, "2")) return SLIM_PROFILE_MAX;
+    if (!strcmp(s, "speed") || !strcmp(s, "3")) return SLIM_PROFILE_SPEED;
     return -1;
 }
 
 const char *const *slim_profile_flags(int level, size_t *count) {
     static const char *const none[] = {NULL};
-    const char *const *l = level == SLIM_PROFILE_MAX ? max_ : level == SLIM_PROFILE_BALANCED ? balanced : none;
+    const char *const *l = level == SLIM_PROFILE_MAX ? max_ : level == SLIM_PROFILE_BALANCED ? balanced
+        : level == SLIM_PROFILE_SPEED ? speed : none;
     if (count) { size_t n = 0; while (l[n]) n++; *count = n; }
     return l;
 }
