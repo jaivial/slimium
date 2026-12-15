@@ -76,7 +76,8 @@ static const prop_def P_PRESS[] = { P("key",S_STR,1), P("tab",S_STR,0), P("conte
 static const prop_def P_WAIT[] = {
     P("selector",S_STR,0), P("text",S_STR,0), P("url",S_STR,0),
     P("visible",S_BOOL,0), P("gone",S_BOOL,0),
-    P("timeout",S_NUM,0), P("timeoutMs","{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000}",0),
+    P("timeout","{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Seconds. A value above 600 is read as milliseconds. Capped at the MCP wait limit (110 s).\"}",0),
+    P("timeoutMs","{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000,\"description\":\"Milliseconds (wins over timeout). Capped at the MCP wait limit (110 s).\"}",0),
     P("tab",S_STR,0), P("context",S_STR,0),
 };
 static const prop_def P_EVAL[] = { P("expression",S_STR,0), P("js",S_STR,0), P("tab",S_STR,0), P("context",S_STR,0) };
@@ -341,6 +342,34 @@ static int allowed(jv args, const char *name, const char *const values[]) {
     for (int i = 0; values[i]; i++) if (json_str_eq(v, values[i])) return 0;
     return slim_seterr("invalid value for '%s'", name);
 }
+/* MCP wait limit. The server runs one call at a time, so a wait longer than the client's own request
+ * timeout (120 s in pi/Claude Code/codex) keeps running after the client gave up and every later call,
+ * `status` included, queues behind it: the server looks dead. `wait {"timeout": 3000}` meant 3 s and
+ * was read as 3000 s (50 min). Override with SLIM_MCP_MAX_WAIT_MS. */
+#define MCP_WAIT_CAP_MS 110000.0
+static double wait_cap_ms(void) {
+    const char *e = getenv("SLIM_MCP_MAX_WAIT_MS");
+    char *end = NULL;
+    double v = e && *e ? strtod(e, &end) : 0;
+    return end && end != e && !*end && v >= 1000 && v <= 3600000 ? v : MCP_WAIT_CAP_MS;
+}
+/* `timeoutMs` (ms) or `timeout` (s; above 600 it can only be ms) -> --timeout-s, capped. */
+static int put_wait_timeout(argv_t *av, jv args) {
+    jv s, ms;
+    if (member(args, "timeout", J_NUM, &s) || member(args, "timeoutMs", J_NUM, &ms)) return -1;
+    double v;
+    if (ms.t != J_NONE) v = json_num(ms, 0);
+    else if (s.t != J_NONE) { v = json_num(s, 0); if (v <= 600) v *= 1000.0; }
+    else return 0;
+    if (!(v > 0)) return slim_seterr("wait timeout must be positive");
+    double cap = wait_cap_ms();
+    if (v > cap) v = cap;
+    if (v < 1) v = 1;
+    char buf[32];
+    snprintf(buf, sizeof buf, "%.3f", v / 1000.0);
+    av_add(av, "--timeout-s"); av_add(av, buf);
+    return 0;
+}
 static int put_common(argv_t *av, jv args) {
     if (put_str(av, args, "tab", "--tab")) return -1;
     return put_num(av, args, "timeoutMs", "--timeout");
@@ -438,7 +467,7 @@ static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const
         else if (json_get(args, "selector", NULL)) { if (put_str(av, args, "selector", NULL)) return -1; }
         else return slim_seterr("wait requires 'selector', 'text', or 'url'");
         if (put_flag(av, args, "visible", "--visible") || put_flag(av, args, "gone", "--gone") ||
-            put_num(av, args, "timeout", "--timeout-s") || put_common(av, args)) return -1;
+            put_wait_timeout(av, args) || put_str(av, args, "tab", "--tab")) return -1;
         break;
     case T_EVAL:
         if (json_get(args, "expression", NULL)) { if (put_str(av, args, "expression", NULL)) return -1; }
