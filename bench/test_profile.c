@@ -236,6 +236,16 @@ int main(void) {
         CHECK(in_list(o, "--js-flags=", "--expose-gc", ' ') == 1);
         CHECK(count_prefix(o, "--renderer-process-limit") == 0 && count_prefix(o, "--num-raster-threads") == 0);
         CHECK(index_of(o, "--use-angle=swiftshader") > 0 && index_of(o, "--disable-extensions") > 0);
+        CHECK(!in_list(o, "--disable-features=", "IsolateOrigins", ','));
+        CHECK(!in_list(o, "--disable-features=", "site-per-process", ','));
+        CHECK(count_prefix(o, "--disable-site-isolation-trials") == 0);
+        free(o);
+    }
+    /* balanced and max still disable site isolation to collapse renderers. */
+    for (int level = SLIM_PROFILE_BALANCED; level <= SLIM_PROFILE_MAX; level++) {
+        char **o = slim_profile_merge_argv(level, chrome, 0, NULL);
+        CHECK(in_list(o, "--disable-features=", "IsolateOrigins", ',') == 1);
+        CHECK(in_list(o, "--disable-features=", "site-per-process", ',') == 1);
         free(o);
     }
     /* Parse. */

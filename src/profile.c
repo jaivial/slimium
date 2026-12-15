@@ -33,11 +33,15 @@
     "--disk-cache-size=1048576", \
     "--enable-aggressive-domstorage-flushing"
 
+/* Disabling site isolation lets cross-site frames share the single renderer
+ * (memory saving for balanced/max; speed keeps site isolation enabled). */
+#define SLIM_DISABLE_ISOLATION "IsolateOrigins,site-per-process"
+
 /* Features nobody driving a browser over DevTools needs; the WebUI omnibox
  * popups are preloaded renderers in headless=new 156+. Audio/PDF/prewarming
  * disable unnecessary helper processes and cold caches. */
 #define SLIM_DISABLE \
-    "IsolateOrigins,site-per-process,WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup," \
+    "WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup," \
     "Translate,OptimizationHints,OptimizationGuideModelDownloading,OptimizationHintsFetching," \
     "OptimizationTargetPrediction,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication," \
     "CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,CalculateNativeWinOcclusion," \
@@ -64,7 +68,7 @@
 
 static const char *const balanced[] = {
     SLIM_SWITCHES,
-    "--disable-features=" SLIM_DISABLE,
+    "--disable-features=" SLIM_DISABLE_ISOLATION "," SLIM_DISABLE,
     "--enable-features=" SLIM_ENABLE,
     SLIM_JS,
     NULL};
@@ -73,7 +77,7 @@ static const char *const balanced[] = {
  * scheduler loop quarantine and GWP-ASan protect against use-after-free: a security cost). */
 static const char *const max_[] = {
     SLIM_SWITCHES,
-    "--disable-features=" SLIM_DISABLE ",PartitionAllocBackupRefPtr,PartitionAllocSchedulerLoopQuarantine,"
+    "--disable-features=" SLIM_DISABLE_ISOLATION "," SLIM_DISABLE ",PartitionAllocBackupRefPtr,PartitionAllocSchedulerLoopQuarantine,"
     "PartitionAllocLargeThreadCacheSize,PartitionAllocEventuallyZeroFreedMemory,GwpAsanMalloc,"
     "GwpAsanPartitionAlloc,PartitionAllocLargeEmptySlotSpanRing,PartitionAllocAdjustSizeWhenInForeground",
     "--enable-features=" SLIM_ENABLE,
