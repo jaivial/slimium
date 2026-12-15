@@ -92,7 +92,7 @@ Tool responses have one compact text content block. Its text is a JSON envelope 
 | `fill` | `selector`, `text` | `tab`; replace field contents |
 | `type` | `selector`, `text` | `tab`; key events per character |
 | `press` | `key` | `tab`; modifiers such as `Control+a` |
-| `wait` | `selector` | `visible`, `gone`, `timeoutMs`, `tab` |
+| `wait` | `selector`, `text` or `url` | `visible`, `gone`, `timeout` (seconds; above 600 read as ms), `timeoutMs`, `tab`; capped at 110 s (`SLIM_MCP_MAX_WAIT_MS`) |
 | `eval` | `expression` | `tab`; awaits promises, returns values by JSON |
 | `text` / `html` | — | `selector`, `tab` |
 | `screenshot` | — | `path`, `inline`, `full`, `selector`, `format=png|jpeg|webp`, `quality`, `tab` |
@@ -156,7 +156,10 @@ benchmark.
 ## Limitations
 
 - Calls are serialized; there is no parallel tool execution or interruption of an in-flight CDP
-  operation. A client timeout does not cancel the underlying browser action.
+  operation. A client timeout does not cancel the underlying browser action, so `wait` is capped at
+  110 s (`SLIM_MCP_MAX_WAIT_MS`, 1 s..1 h), below the usual 120 s client request timeout: a longer
+  wait kept running after the client gave up and every later call, `status` included, queued behind
+  it until the server looked dead.
 - Responses are newline-framed even when a request used `Content-Length` framing.
 - No JSON-RPC request batch arrays, resources, prompts, roots, sampling, or tool-list change
   notifications are advertised.
