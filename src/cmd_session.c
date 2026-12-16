@@ -740,6 +740,7 @@ int cmd_status(ctx_t *c, int argc, char **argv) {
         out_t(c, "keeper   %d\n", kp); out_i(c, "keeper", kp);
         if (kp) { out_t(c, "emu_gen  %d/%d\n", kg, c->st.gen); out_i(c, "keeper_gen", kg); }
         out_b(c, "attached", c->st.attached);
+        if (!c->st.attached) out_b(c, "headless", c->st.headless);
         if (c->st.attached) out_t(c, "attached yes\n");
         if (c->st.target) { out_t(c, "tab      %s\n", c->st.target); out_s(c, "tab", c->st.target); }
         if (c->st.user) {

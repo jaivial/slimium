@@ -95,6 +95,7 @@ NOPROC=${SLIM_NO_PROC:-}
 t status 0 'alive +yes' status
 [ -z "$NOPROC" ] && check status-mem 'pss_kb +[0-9]+'
 t status-json 0 '"alive":true' --json status
+check status-headless '"headless":true'
 t sessions 0 "$SES" sessions
 
 # ---- navigation ----
