@@ -3,6 +3,8 @@
 (function () {
 const G = globalThis;
 const C = G.__ne_core;
+const setTimeout = (f, ms, ...a) => C.timeout(f, ms, ...a);
+const Promise = G.Promise;
 const {hide, Node, Element, Text, Comment, DocumentFragment, DocumentType, HTMLCollection, NodeList, mkList, mixin, parentOps, insert, remove, next, fire, dispatch, defineOn, ONEVENTS, HTML_NS, SVG_NS, DOMEx, styleProxy, CSSStyleDeclaration, DOMTokenList} = C;
 
 /* ---------- Document ---------- */

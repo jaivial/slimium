@@ -6,6 +6,8 @@
 (function () {
 const G = globalThis;
 const NE = G.__ne;
+/* engine-internal timers: page code may replace window.setTimeout (FB/Meta bundles do) */
+const setTimeout = (f, ms, ...a) => G.__ne_core.timeout(f, ms, ...a);
 delete G.__ne;
 const hide = (o, k, v) => Object.defineProperty(o, k, {value: v, writable: true, configurable: true, enumerable: false});
 const def = (o, k, get, set) => Object.defineProperty(o, k, {get, set, configurable: true, enumerable: true});
@@ -86,6 +88,7 @@ mkEvent('MediaQueryListEvent', Event, {media: '', matches: false});
 class EventTarget {
   constructor() { hide(this, LIS, null); }
   addEventListener(type, fn, opt) {
+    if (this == null) return G.addEventListener(type, fn, opt);   /* bare addEventListener(...) in strict code */
     if (!fn) return;
     const capture = typeof opt === 'boolean' ? opt : !!(opt && opt.capture);
     const once = !!(opt && typeof opt === 'object' && opt.once), passive = !!(opt && typeof opt === 'object' && opt.passive);
@@ -98,12 +101,14 @@ class EventTarget {
     if (sig) { if (sig.aborted) { a.pop(); return; } sig.addEventListener('abort', () => this.removeEventListener(type, fn, capture)); }
   }
   removeEventListener(type, fn, opt) {
+    if (this == null) return G.removeEventListener(type, fn, opt);
     const m = this[LIS]; if (!m) return;
     const a = m.get(type); if (!a) return;
     const capture = typeof opt === 'boolean' ? opt : !!(opt && opt.capture);
     for (let i = 0; i < a.length; i++) if (a[i].fn === fn && a[i].capture === capture) { a[i].removed = true; a.splice(i, 1); return; }
   }
   dispatchEvent(ev) {
+    if (this == null) return G.dispatchEvent(ev);
     if (!(ev instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
     return dispatch(this, ev);
   }

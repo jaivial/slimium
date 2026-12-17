@@ -198,7 +198,7 @@ static const prop_def P_OTPCAP[] = { P("name",S_STR,1), P("issuer",S_STR,0), P("
 static const tool_def TOOLS[] = {
     {"browser_status","Browser/session liveness, profile, tabs, and memory.","status",NULL,0,T_STATUS},
     {"status","Alias for browser_status: engine, liveness, tabs, and memory.","status",NULL,0,T_STATUS},
-    {"browser_start","Start the selected session's Chromium browser.","start",P_START,NP(P_START),T_START},
+    {"browser_start","Start the selected session's browser (Chromium; engine:\"native\" = no-render slimium-native, lowest RAM, no screenshots).","start",P_START,NP(P_START),T_START},
     {"browser_stop","Stop the selected session's own browser (or detach an attached session).","stop",NULL,0,T_STOP},
     {"tabs","List page tabs (incl. hibernated/suspended); gc:true collects/hibernates idle tabs; stats:true shows counts & RAM.","tabs",P_TABS,NP(P_TABS),T_TABS},
     {"open","Open a tab and make it current.","open",P_OPEN,NP(P_OPEN),T_OPEN},

@@ -642,6 +642,8 @@ FN(n_pageInfo) {
     JS_SetPropertyStr(ctx, o, "vh", JS_NewInt32(ctx, p->vh));
     JS_SetPropertyStr(ctx, o, "dpr", JS_NewFloat64(ctx, p->dpr));
     JS_SetPropertyStr(ctx, o, "lang", JS_NewString(ctx, p->accept_lang ? p->accept_lang : "en-US"));
+    const char *dbg = getenv("SLIM_NATIVE_DEBUG");
+    JS_SetPropertyStr(ctx, o, "debug", JS_NewBool(ctx, dbg && *dbg && strcmp(dbg, "0")));
     return o;
 }
 

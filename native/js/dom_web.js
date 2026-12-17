@@ -5,6 +5,7 @@
 const G = globalThis;
 const C = G.__ne_core;
 const NE = C.NE;
+const Promise = G.Promise;
 const {hide, fire, dispatch, defineOn, WINEVENTS, DOMEx, EventTarget, Event} = C;
 
 /* ================= URL ================= */
@@ -225,6 +226,9 @@ G.__ne_timer = function (id) {
   if (t.repeat) NE.setTimer(id, Math.max(t.ms, 4)); else TIMERS.delete(id);
   try { if (typeof t.fn === 'function') t.fn.apply(G, t.args); else (0, eval)(String(t.fn)); } catch (e) { reportError(e); }
 };
+const setTimeout = (fn, ms, ...a) => addTimer(fn, ms, a, false);
+const clearTimeout = id => { if (TIMERS.delete(+id)) NE.clearTimer(+id); };
+C.timeout = setTimeout;
 G.setTimeout = (fn, ms, ...a) => addTimer(fn, ms, a, false);
 G.setInterval = (fn, ms, ...a) => addTimer(fn, ms, a, true);
 G.clearTimeout = G.clearInterval = id => { if (TIMERS.delete(+id)) NE.clearTimer(+id); };
@@ -266,7 +270,10 @@ G.console = {
   timeLog: (l = 'default', ...a) => { const t = timers.get(l); if (t !== undefined) consoleCall('log', [l + ': ' + (G.performance.now() - t) + ' ms', ...a]); },
   clear: () => consoleCall('clear', []), profile() {}, profileEnd() {}, timeStamp() {}, context() { return G.console; },
 };
+let DBG = null;
 function reportError(e) {
+  if (DBG === null) DBG = !!NE.pageInfo().debug;
+  if (DBG) NE.log('error: ' + (e && e.stack ? String(e) + '\n' + e.stack : String(e)));
   const ev = new G.ErrorEvent('error', {cancelable: true, message: e && e.message ? (e.name || 'Error') + ': ' + e.message : String(e), error: e, filename: DOC_URL});
   let handled = false;
   try { handled = !dispatch(G, ev); } catch (x) {}

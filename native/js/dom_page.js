@@ -4,6 +4,8 @@
 (function () {
 const G = globalThis;
 const C = G.__ne_core;
+const setTimeout = (f, ms, ...a) => C.timeout(f, ms, ...a);
+const Promise = G.Promise;
 const NE = C.NE;
 const H = G.__ne_html;
 const W = G.__ne_web;
@@ -741,7 +743,9 @@ G.__ne_forms = {entries, submit, labels};
 /* ================= page boot: scripts, styles, events ================= */
 const JS_TYPES = /^(|text\/javascript|application\/javascript|text\/ecmascript|application\/ecmascript|application\/x-javascript|text\/x-javascript|text\/jscript|text\/livescript|module)$/;
 const PRELOAD = new Map();
-let LOAD_BLOCKERS = 0, LOADED = false, PARSING = true, DYN_ORDERED = [];
+const BLK = new Map(); let BLKID = 0;
+function block(what) { const k = ++BLKID; BLK.set(k, what); return k; }
+let LOADED = false, PARSING = true, DYN_ORDERED = [];
 let PENDING_SCRIPTS = [], WRITE_POINT = null;
 function scriptKind(el) {
   if (el.hasAttribute('nomodule') && (el.getAttribute('type') || '').toLowerCase() !== 'module') return null;
@@ -751,9 +755,13 @@ function scriptKind(el) {
   if (!JS_TYPES.test(t)) return null;
   return t === 'module' ? 'module' : 'classic';
 }
+const INFLIGHT = new Set();
+G.__ne_debug = () => ({blockers: [...BLK.values()].map(String), parsing: PARSING, loaded: LOADED, pendingScripts: PENDING_SCRIPTS.length, inflight: [...INFLIGHT], preload: [...PRELOAD.keys()]});
 function fetchText(url, rtype) {
   if (PRELOAD.has(url)) { const p = PRELOAD.get(url); PRELOAD.delete(url); return p; }
-  return new Promise(res => {
+  INFLIGHT.add(url);
+  return new Promise(res0 => {
+    const res = r => { INFLIGHT.delete(url); res0(r); };
     if (url.startsWith('blob:')) { const b = W.BLOBS.get(url); res(b ? {ok: true, text: NE.utf8Decode(b._b)} : {ok: false}); return; }
     W.rawFetch('GET', url, '', null, {credentials: true, rtype: rtype || 'Script'}, (st, stt, u, h, buf, err) => res({ok: !err && st < 400 && st > 0, text: buf ? NE.utf8Decode(buf) : '', status: st}));
   });
@@ -782,10 +790,10 @@ function prepareScript(el) {
   }
   let url;
   try { url = new URL(src, DOC.baseURI).href; } catch (e) { setTimeout(() => fire(el, 'error'), 0); return; }
-  LOAD_BLOCKERS++;
+  const bk = block('script ' + url);
   const ordered = el._forceAsync === false && !el.hasAttribute('async');
   const p = fetchText(url, 'Script');
-  const ent = {el, p, url, kind, done: false, res: null};
+  const ent = {el, p, url, kind, done: false, res: null, bk};
   if (ordered) DYN_ORDERED.push(ent);
   p.then(r => {
     ent.done = true; ent.res = r;
@@ -797,12 +805,12 @@ function finishScript(e) {
   setTimeout(() => {
     if (e.res.ok) { runScript(e.el, e.res.text, e.url, e.kind); fire(e.el, 'load'); }
     else fire(e.el, 'error');
-    unblock();
+    unblock(e.bk);
   }, 0);
 }
-function unblock() { LOAD_BLOCKERS--; maybeLoad(); }
+function unblock(k) { BLK.delete(k); maybeLoad(); }
 function maybeLoad() {
-  if (PARSING || LOADED || LOAD_BLOCKERS > 0) return;
+  if (PARSING || LOADED || BLK.size > 0) return;
   LOADED = true;
   setTimeout(() => {
     DOC._rs = 'complete';
@@ -825,10 +833,10 @@ function loadStylesheet(el) {
   let url; try { url = new URL(href, DOC.baseURI).href; } catch (e) { return; }
   if (rel.includes('stylesheet')) {
     el._cssStarted = true;
-    LOAD_BLOCKERS++;
+    const bk = block('css ' + url);
     fetchText(url, 'Stylesheet').then(r => {
       if (r.ok) { LINK_CSS.set(el, r.text.length > 4 << 20 ? '' : r.text); bumpSheets(); }
-      setTimeout(() => { fire(el, r.ok ? 'load' : 'error'); unblock(); }, 0);
+      setTimeout(() => { fire(el, r.ok ? 'load' : 'error'); unblock(bk); }, 0);
     });
   } else if ((rel.includes('preload') || rel.includes('modulepreload')) && (el.getAttribute('as') === 'script' || rel.includes('modulepreload'))) {
     el._cssStarted = true;
@@ -843,8 +851,7 @@ function fakeImageLoad(el) {
   if (!el.getAttribute('src') && !el.getAttribute('srcset')) return;
   el._complete = false;
   const tok = el._imgTok = (el._imgTok || 0) + 1;
-  LOAD_BLOCKERS += PARSING || !LOADED ? 1 : 0;
-  const blocks = PARSING || !LOADED;
+  const bk = PARSING || !LOADED ? block('img ' + el.getAttribute('src')) : 0;
   setTimeout(() => {
     if (el._imgTok === tok) {
       el._complete = true;
@@ -852,7 +859,7 @@ function fakeImageLoad(el) {
       if (s.startsWith('data:image/svg') || /\.(svg|png|gif|jpe?g|webp|avif|ico)(\?|$)/i.test(s) || s.startsWith('blob:') || s.startsWith('data:')) { el._nw = el._nw || 1; el._nh = el._nh || 1; }
       fire(el, 'load');
     }
-    if (blocks) unblock();
+    if (bk) unblock(bk);
   }, 0);
 }
 const imgAttr = G.HTMLImageElement.prototype._attrChanged;
@@ -942,7 +949,8 @@ G.__ne_boot = function (info) {
   const scripts = buildDocument(info, d);
   C.bumpMV();
   NE.title(DOC.title);
-  PARSING = true; LOADED = false; LOAD_BLOCKERS = 0;
+  PARSING = true; LOADED = false; BLK.clear();
+  for (const el of DOC.querySelectorAll('link[rel]')) loadStylesheet(el);
   /* external parser scripts: fetch all up front, execute in document order */
   const queue = [];
   for (const el of scripts) {
@@ -954,13 +962,12 @@ G.__ne_boot = function (info) {
       queue.push({el, kind, url, p: fetchText(url, 'Script'), async: el.hasAttribute('async'), defer: el.hasAttribute('defer') || kind === 'module'});
     } else queue.push({el, kind, text: null, async: kind === 'module' && el.hasAttribute('async'), defer: kind === 'module' && !el.hasAttribute('async')});
   }
-  for (const el of DOC.querySelectorAll('link[rel]')) loadStylesheet(el);
   for (const el of DOC.querySelectorAll('img[src],img[srcset]')) fakeImageLoad(el);
-  for (const el of DOC.querySelectorAll('iframe')) { LOAD_BLOCKERS++; setTimeout(() => { fire(el, 'load'); unblock(); }, 0); }
+  for (const el of DOC.querySelectorAll('iframe')) { const bk = block('iframe'); setTimeout(() => { fire(el, 'load'); unblock(bk); }, 0); }
   const deferred = [];
   for (const q of queue) {
     q.el._started = true;
-    if (q.async && q.p) { LOAD_BLOCKERS++; q.p.then(r => setTimeout(() => { if (r.ok) { runScript(q.el, r.text, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error'); unblock(); }, 0)); }
+    if (q.async && q.p) { const bk = block('async ' + q.url); q.p.then(r => setTimeout(() => { if (r.ok) { runScript(q.el, r.text, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error'); unblock(bk); }, 0)); }
   }
   PENDING_SCRIPTS = queue.filter(q => !q.async).map(q => q);
   const runNext = async () => {
