@@ -253,7 +253,10 @@ let EXEC_ID = 1;
 /* console arguments get object handles only while a client has Runtime enabled, and at most a
  * bounded number of them (handles keep their objects alive) */
 function remoteArg(v, live) { try { return G.__ne_remote(v, false, true, live ? 'console' : null); } catch (e) { return {type: 'string', value: String(v)}; } }
+let CDBG = null;
 function consoleCall(type, args) {
+  if (CDBG === null) CDBG = !!NE.pageInfo().debug;
+  if (CDBG && (type === 'error' || type === 'warning')) { try { NE.log('console.' + type + ': ' + args.map(a => a && a.stack ? String(a) + ' ' + a.stack : typeof a === 'string' ? a : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })()).join(' ').slice(0, 2000)); } catch (e) {} }
   const live = NE.has('Runtime');
   const params = {type, args: args.map(a => remoteArg(a, live)), executionContextId: EXEC_ID, timestamp: Date.now(), stackTrace: {callFrames: []}};
   const s = JSON.stringify(params);
@@ -1016,6 +1019,7 @@ function clone(v, seen) {
   else if (v instanceof Map) { o = new Map(); seen.set(v, o); for (const [k, x] of v) o.set(clone(k, seen), clone(x, seen)); return o; }
   else if (v instanceof Set) { o = new Set(); seen.set(v, o); for (const x of v) o.add(clone(x, seen)); return o; }
   else if (v instanceof Blob) return v;
+  else if (v instanceof CryptoKey) { o = new CryptoKey(v.type, clone(v.algorithm, seen), v.usages.slice(), v._raw, v.extractable); seen.set(v, o); return o; }
   else if (v instanceof Error) { o = new v.constructor(v.message); o.name = v.name; }
   else if (v instanceof C.Node) throw DOMEx("Failed to execute 'structuredClone' on 'Window': " + v.constructor.name + ' object could not be cloned.', 'DataCloneError');
   else if (Array.isArray(v)) { o = []; seen.set(v, o); for (let i = 0; i < v.length; i++) o[i] = clone(v[i], seen); return o; }
