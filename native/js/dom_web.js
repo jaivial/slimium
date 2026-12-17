@@ -425,6 +425,7 @@ const subtle = {
   },
   wrapKey() { return notSup('wrapKey'); }, unwrapKey() { return notSup('unwrapKey'); },
 };
+if (NE.pageInfo().debug) for (const m of Object.keys(subtle)) { const f = subtle[m]; subtle[m] = function (...a) { let r; try { r = f.apply(this, a); } catch (e) { NE.log('subtle.' + m + ' threw ' + e); throw e; } return Promise.resolve(r).then(v => v, e => { let d = ''; try { d = JSON.stringify(a.map(x => x && x.name ? x.name : x instanceof CryptoKey ? x.algorithm : typeof x === 'string' ? x : (x && x.byteLength !== undefined ? 'bytes' + x.byteLength : x))).slice(0, 300); } catch (_) {} NE.log('subtle.' + m + ' rejected ' + (e && e.name) + ': ' + (e && e.message) + ' args ' + d); throw e; }); }; }
 G.crypto = {
   getRandomValues(a) {
     if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array) throw DOMEx("Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type 'Float32Array', which is not an integer array type.", 'TypeMismatchError');
@@ -1123,7 +1124,7 @@ G.navigator = {
   permissions,
   clipboard: {writeText(t) { G.__ne_clip = String(t); return Promise.resolve(); }, readText() { return Promise.resolve(G.__ne_clip || ''); }, write() { return Promise.resolve(); }, read() { return Promise.resolve([]); }},
   serviceWorker: {register() { return Promise.reject(DOMEx('slimium-native: service workers are not supported', 'NotSupportedError')); }, getRegistration() { return Promise.resolve(undefined); }, getRegistrations() { return Promise.resolve([]); }, get ready() { return new Promise(() => {}); }, controller: null, addEventListener() {}, removeEventListener() {}, startMessages() {}},
-  storage: {estimate() { return Promise.resolve({quota: 2 ** 31, usage: 0}); }, persist() { return Promise.resolve(false); }, persisted() { return Promise.resolve(false); }, getDirectory() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); }},
+  storage: {estimate() { return Promise.resolve({quota: 2 ** 31, usage: 0}); }, persist() { return Promise.resolve(true); }, persisted() { return Promise.resolve(true); }, getDirectory() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); }},
   mediaDevices: {enumerateDevices() { return Promise.resolve([]); }, getUserMedia() { return Promise.reject(DOMEx('Requested device not found', 'NotFoundError')); }, addEventListener() {}, removeEventListener() {}},
   geolocation: {getCurrentPosition(ok, err) { if (G.__ne_geo) setTimeout(() => ok({coords: G.__ne_geo, timestamp: Date.now()}), 0); else if (err) setTimeout(() => err({code: 1, message: 'User denied Geolocation'}), 0); }, watchPosition() { return 0; }, clearWatch() {}},
   connection: {effectiveType: '4g', downlink: 10, rtt: 50, saveData: false, type: 'wifi', addEventListener() {}, removeEventListener() {}},

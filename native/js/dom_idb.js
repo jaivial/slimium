@@ -68,6 +68,8 @@ function toRange(q) {
  * (next to localStorage) after every committed write, and loaded on first use, so apps that keep
  * their keys in IndexedDB (WhatsApp Web) survive a reload or a restart. */
 const NE = C.NE;
+const TRACE = (() => { try { return !!NE.pageInfo().debug; } catch (e) { return false; } })();
+const T = (...a) => { if (TRACE) try { NE.log('idb: ' + a.map(x => typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch (e) { return String(x); } })()).join(' ').slice(0, 8000)); } catch (e) {} };
 const DBS = new Map();
 let LOADED = false, SAVING = false;
 const idbKey = () => { try { return location.origin === 'null' ? null : location.origin + '#indexeddb'; } catch (e) { return null; } };
@@ -198,6 +200,7 @@ class IDBTransaction extends EventTarget {
     if (this._onDone) this._onDone();
   }
   abort() {
+    T('abort', this.db && this.db.name, this._names, this.mode, this._err ? this._err.name + ': ' + this._err.message : '(explicit)', new Error().stack.split('\n').slice(1, 4).join(' | '));
     if (this._state === 'finished') return;
     this._state = 'finished';
     if (this._snap) this.db._db.stores = this._snap;
@@ -235,7 +238,7 @@ class IDBDatabase extends EventTarget {
     if (o && o.durability) tx.durability = o.durability;
     return tx;
   }
-  close() { this._closed = true; }
+  close() { T('close', this._db.name); this._closed = true; }
 }
 defineOn(IDBDatabase.prototype, ['abort', 'close', 'error', 'versionchange']);
 
@@ -359,6 +362,7 @@ function cursor(src, tx, listFn, dir, withValue) {
 /* ---- factory ---- */
 const indexedDB = {
   open(name, version) {
+    T('open', name, version);
     name = String(name);
     if (version !== undefined && (!(version >= 1) || version !== Math.floor(version))) throw new TypeError("Failed to execute 'open' on 'IDBFactory': The optional version provided (" + version + ') is not a valid integer version.');
     const req = new IDBOpenDBRequest(null, null);
@@ -390,6 +394,7 @@ const indexedDB = {
     return req;
   },
   deleteDatabase(name) {
+    T('deleteDatabase', name, new Error().stack.split('\n').slice(1, 40).join(' | '));
     const req = new IDBOpenDBRequest(null, null);
     setTimeout(() => { loadAll(); const db = DBS.get(String(name)); DBS.delete(String(name)); saveAll(); req._res = undefined; req._rs = 'done'; fire(req, 'success', {oldVersion: db ? db.version : 0, newVersion: null}, IDBVersionChangeEvent); }, 0);
     return req;
