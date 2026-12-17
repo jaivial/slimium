@@ -1,5 +1,4 @@
-/* slimium-native dom.js: IndexedDB, in memory (per document; not persisted across navigations
- * or restarts). Enough of the API for apps that require it to boot: databases, versionchange
+/* slimium-native dom.js: IndexedDB, kept in memory and persisted per origin in the user data dir. Enough of the API for apps that require it to boot: databases, versionchange
  * upgrades, object stores (keyPath / autoIncrement), indexes (unique, multiEntry), key ranges,
  * cursors, transactions with auto-commit. Values are structured-cloned. */
 'use strict';
@@ -65,7 +64,76 @@ function toRange(q) {
 }
 
 /* ---- storage model ---- */
-const DBS = new Map();   /* name -> {name, version, stores: Map(name -> store)} */
+/* name -> {name, version, stores: Map(name -> store)}. Persisted per origin in the user data dir
+ * (next to localStorage) after every committed write, and loaded on first use, so apps that keep
+ * their keys in IndexedDB (WhatsApp Web) survive a reload or a restart. */
+const NE = C.NE;
+const DBS = new Map();
+let LOADED = false, SAVING = false;
+const idbKey = () => { try { return location.origin === 'null' ? null : location.origin + '#indexeddb'; } catch (e) { return null; } };
+function enc(v) {
+  if (v === undefined) return {$u: 1};
+  if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? v : {$n: String(v === 0 ? '-0' : v)};
+  if (typeof v !== 'object' || v === null) return v;
+  if (v instanceof Date) return {$d: v.getTime()};
+  if (v instanceof ArrayBuffer) return {$ab: NE.b64enc(v)};
+  if (ArrayBuffer.isView(v)) return {$ta: v.constructor.name, b: NE.b64enc(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))};
+  if (G.CryptoKey && v instanceof G.CryptoKey) return {$ck: [v.type, enc(v.algorithm), v.usages, NE.b64enc(v._raw), v.extractable]};
+  if (v instanceof Map) return {$m: [...v].map(([a, b]) => [enc(a), enc(b)])};
+  if (v instanceof Set) return {$s: [...v].map(enc)};
+  if (v instanceof RegExp) return {$r: [v.source, v.flags]};
+  if (Array.isArray(v)) return v.map(enc);
+  const o = {}; for (const k of Object.keys(v)) o[k] = enc(v[k]);
+  return Object.keys(o).some(k => k[0] === '$') ? {$o: o} : o;
+}
+function dec(v) {
+  if (typeof v !== 'object' || v === null) return v;
+  if (Array.isArray(v)) return v.map(dec);
+  if ('$u' in v) return undefined;
+  if ('$n' in v) return v.$n === '-0' ? -0 : Number(v.$n);
+  if ('$d' in v) return new Date(v.$d);
+  if ('$ab' in v) return NE.b64dec(v.$ab).slice(0);
+  if ('$ta' in v) { const T = G[v.$ta] || Uint8Array; return new T(NE.b64dec(v.b).slice(0)); }
+  if ('$ck' in v) { const [t, a, u, r, e] = v.$ck; return new G.CryptoKey(t, dec(a), u, NE.b64dec(r).slice(0), e); }
+  if ('$m' in v) return new Map(v.$m.map(([a, b]) => [dec(a), dec(b)]));
+  if ('$s' in v) return new Set(v.$s.map(dec));
+  if ('$r' in v) return new RegExp(v.$r[0], v.$r[1]);
+  const src = '$o' in v ? v.$o : v, o = {};
+  for (const k of Object.keys(src)) o[k] = dec(src[k]);
+  return o;
+}
+function loadAll() {
+  if (LOADED) return;
+  LOADED = true;
+  const key = idbKey(); if (!key) return;
+  let raw = null; try { raw = NE.storageLoad(key); } catch (e) {}
+  if (!raw) return;
+  try {
+    for (const d of JSON.parse(raw)) {
+      const stores = new Map();
+      for (const s of d.stores) {
+        const st = newStore(s.name, s.keyPath, s.autoIncrement); st.next = s.next;
+        st.recs = s.recs.map(([k, v]) => [dec(k), dec(v)]);
+        for (const ix of s.indexes) st.indexes.set(ix.name, ix);
+        stores.set(s.name, st);
+      }
+      DBS.set(d.name, {name: d.name, version: d.version, stores});
+    }
+  } catch (e) { DBS.clear(); }
+}
+function saveAll() {
+  if (SAVING) return;
+  SAVING = true;
+  Promise.resolve().then(() => {
+    SAVING = false;
+    const key = idbKey(); if (!key) return;
+    const out = [];
+    for (const d of DBS.values()) out.push({name: d.name, version: d.version, stores: [...d.stores.values()].map(st => ({
+      name: st.name, keyPath: st.keyPath, autoIncrement: st.autoIncrement, next: st.next,
+      recs: st.recs.map(([k, v]) => [enc(k), enc(v)]), indexes: [...st.indexes.values()]}))});
+    try { NE.storageSave(key, JSON.stringify(out)); } catch (e) {}
+  });
+}
 function newStore(name, keyPath, autoIncrement) { return {name, keyPath: keyPath === undefined ? null : keyPath, autoIncrement: !!autoIncrement, next: 1, recs: [], indexes: new Map()}; }
 function find(recs, key) { let lo = 0, hi = recs.length; while (lo < hi) { const m = (lo + hi) >> 1; const c = cmp(recs[m][0], key); if (c === 0) return m; if (c < 0) lo = m + 1; else hi = m; } return -(lo + 1); }
 function indexEntries(st, ix) {
@@ -116,6 +184,7 @@ class IDBTransaction extends EventTarget {
       try { r._res = op(); r._rs = 'done'; fire(r, 'success'); }
       catch (e) {
         r._err = e instanceof Error ? e : DOMEx(String(e), 'UnknownError'); r._rs = 'done'; r._res = undefined;
+        if (NE.pageInfo().debug) NE.log('idb error: ' + this.db.name + ' [' + this._names.join(',') + '] ' + this.mode + ': ' + r._err.name + ': ' + r._err.message + (e && e.stack ? '\n' + e.stack : ''));
         const ok = fire(r, 'error', {bubbles: true, cancelable: true});
         if (ok) { this._err = r._err; this.abort(); return; }
       }
@@ -124,6 +193,7 @@ class IDBTransaction extends EventTarget {
     }
     /* nothing queued after the last callbacks (and their microtasks): commit */
     this._state = 'finished';
+    if (this.mode !== 'readonly') saveAll();
     fire(this, 'complete');
     if (this._onDone) this._onDone();
   }
@@ -293,6 +363,7 @@ const indexedDB = {
     if (version !== undefined && (!(version >= 1) || version !== Math.floor(version))) throw new TypeError("Failed to execute 'open' on 'IDBFactory': The optional version provided (" + version + ') is not a valid integer version.');
     const req = new IDBOpenDBRequest(null, null);
     setTimeout(() => {
+      loadAll();
       let db = DBS.get(name);
       const old = db ? db.version : 0;
       const nv = version === undefined ? (old || 1) : version;
@@ -320,10 +391,10 @@ const indexedDB = {
   },
   deleteDatabase(name) {
     const req = new IDBOpenDBRequest(null, null);
-    setTimeout(() => { const db = DBS.get(String(name)); DBS.delete(String(name)); req._res = undefined; req._rs = 'done'; fire(req, 'success', {oldVersion: db ? db.version : 0, newVersion: null}, IDBVersionChangeEvent); }, 0);
+    setTimeout(() => { loadAll(); const db = DBS.get(String(name)); DBS.delete(String(name)); saveAll(); req._res = undefined; req._rs = 'done'; fire(req, 'success', {oldVersion: db ? db.version : 0, newVersion: null}, IDBVersionChangeEvent); }, 0);
     return req;
   },
-  databases() { return Promise.resolve([...DBS.values()].map(d => ({name: d.name, version: d.version}))); },
+  databases() { loadAll(); return Promise.resolve([...DBS.values()].map(d => ({name: d.name, version: d.version}))); },
   cmp(a, b) { return cmp(a, b); },
 };
 Object.assign(G, {indexedDB, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBTransaction, IDBDatabase, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBVersionChangeEvent, IDBFactory: function IDBFactory() {}});
