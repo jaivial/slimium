@@ -30,6 +30,7 @@ slimium (CLI / MCP, unchanged)  --CDP over WebSocket-->  slimium-native (1 proce
                                                          ├─ ne_tls.c   TLS + AES via the system libssl/libcrypto (dlopen)
                                                          ├─ ne_html.c  HTML tokenizer + tree builder
                                                          ├─ ne_loop.c  poll(2) loop + timers
+                                                         ├─ ne_wasm.c  WebAssembly JS API (lazy) over wasm.c, our interpreter
                                                          ├─ QuickJS-ng (vendored C, MIT) runs page JS
                                                          └─ dom.js     DOM + Web APIs in JS, compiled into the binary
 ```
@@ -84,7 +85,7 @@ Unsupported methods answer with a one-line error instead of pretending, e.g.
 engine: there are no pixels; use text/html/snapshot)`. Unknown methods: `'X' wasn't found`.
 
 Not available: screenshots/PDF/screencast/recording, iframes' documents (`<iframe>` elements exist,
-`contentDocument` is `null`), Web Workers, WebAssembly, service workers, media playback, WebGL/
+`contentDocument` is `null`), Web Workers, WebAssembly SIMD/threads/exceptions (see below), service workers, media playback, WebGL/
 canvas pixels (2D context calls are no-ops), `Fetch.*` interception, response bodies
 (`Network.getResponseBody`), persistent IndexedDB/Cache (in memory per document). Cookies and
 localStorage persist in the user data dir (`~/.local/share/slimium/<session>-native`).
@@ -132,14 +133,93 @@ CSS cascade that keeps only the properties that decide visibility and hit-testin
 13 k-rule atomic sheet: 20 MB -> 1 MB). Next step with the largest expected win: lazy compilation
 of function bodies in QuickJS (compile on first call), which is engine work, not done here.
 
+**WebAssembly (measured 2026-12-17, same method, median of 3).** Before = `origin/main` (f7e2ac9),
+after = this engine with WebAssembly; same machine, back to back:
+
+| workload | build | idle MB | loaded MB | peak MB | after MB |
+|---|---|---:|---:|---:|---:|
+| fixture (never reads `WebAssembly`) | before | 4.3 | 6.7 | 9.3 | 9.3 |
+| | after | 4.6 | 6.7 | 9.4 | 9.4 |
+| web.whatsapp.com/login (QR + phone form) | before | 4.6 | 73.0 | 103.8 | 74.7 |
+| | after | 4.3 | 72.7 | 105.0 | 74.8 |
+
+Idle varies 4.3-4.6 run to run in both builds and WhatsApp's peak 101-106 MB, so neither moves
+beyond noise. With `--wasm` the WhatsApp run then makes the page run its own wasm users (ML-KEM-1024
+key pair, encapsulation and decapsulation through `WAKemModule` and liboqs; the url-spoof module):
++0.1 to +1.5 MB PSS (75.0 -> 76.5, 75.9 -> 76.0). One run got WhatsApp's heavier page variant
+(101 MB loaded), where the same step loads further JS bundles and grows by 13 MB; that is JS, not
+wasm. Read directly from `/proc/PID/smaps` with both modules live: liboqs' 16 MiB memory has 44 KB
+resident, each url-spoof instance 40 KB, the interpreter stack 4 KB. Materialising the API on a
+page costs +66 KB PSS, instantiating and calling a small module +15 KB. The RAM after linking and
+the first history sync is measured once the phone is linked (see the PR).
+
 Memory accounting: slimium-native is one process (`procs 1` in `slimium mem`/`status`); there is
 no governor, keeper or zygote. `slimium mem` reports its PSS/RSS/USS and the JS heap per tab.
+
+## WebAssembly
+
+`WebAssembly` is a lazy global: a page that never reads it costs nothing (one accessor on the
+global object). The first read compiles the API layer (`native/js/wasm_api.js`, ~200 lines, its
+bytecode cached per process) and hands it the native side (`native/ne_wasm.c`); the interpreter's
+value stack (8 MiB of address space) is mapped on the first call into wasm and committed only as
+used.
+
+**What WhatsApp Web needs** (measured on its current bundles): two modules, both fetched through
+`WebAssembly.compileStreaming(fetch(url))` and instantiated with `WebAssembly.instantiate(module,
+imports)`; `new WebAssembly.Instance(module)` and `instanceof WebAssembly.Memory` checks;
+typed-array views over `memory.buffer`:
+
+| module | size | used for | imports / features |
+|---|---:|---|---|
+| liboqs (`WALiboqsWasm`, Emscripten) | 37 KB | ML-KEM-1024 key exchange (`WAKemModule`) | 9 Emscripten imports (fd_*, resize_heap); MVP + sign-ext; memory 256 pages initial (16 MiB), max 32768 |
+| url-spoof checks (`WAUrlSpoofChecksWasm`) | 92 KB | homoglyph checks of link hosts in messages | none; MVP + sign-ext + bulk memory (memory.copy/fill) |
+
+Before using them it probes `validate()` for bulk memory and `ref.null func`, and instantiates a
+module that passes an i64 as BigInt. No SIMD, threads, exceptions or tail calls. (The calls
+feature loads a separate VoIP wasm with pthread workers; not supported.)
+
+**Runtime choice.** Evaluated for RAM, size, coverage and fit:
+
+* *wasm3* (MIT): small and lazy, but unmaintained since 2023; `m3_Call` restarts at the runtime's
+  stack base, so a JS import that calls back into an export (Emscripten glue does) overwrites the
+  caller's frames; no hook for the JS task budget; linear memory grows by `realloc`, which moves
+  the base under live `ArrayBuffer` views.
+* *WAMR fast-interp* (Apache-2.0 with LLVM exception): mature and complete, but a large CMake-
+  configured tree (loader + interpreter + platform layer) and its fast interpreter pre-compiles
+  the whole module at load (2-4x the code size in RAM).
+* *own interpreter* (chosen): `native/wasm.c`, ~1,600 lines of C11 (libc only). It decodes and
+  fully type-checks a module like the spec (so `validate()` and `CompileError` are real), keeps
+  the module bytes, and compiles a function body into word code (resolved branch targets and stack
+  heights) on its first call, so unused functions cost nothing. One shared value stack makes calls
+  re-entrant (wasm -> JS import -> wasm export -> ...). Linear memory reserves its whole address
+  range once (`PROT_NONE`, no RAM) and commits pages on grow: the base never moves and pages cost
+  RAM only when touched (WhatsApp's liboqs asks for 16 MiB and touches ~1 MiB). Every 65,536
+  backward branches/calls it polls the same deadline as QuickJS's interrupt handler, so
+  `SLIM_NATIVE_JS_BUDGET_MS` stops an endless wasm loop with `RuntimeError: interrupted`.
+  Binary cost: +64 KB (1,040,336 -> 1,105,992 bytes stripped).
+
+Supported: the MVP, mutable globals, sign extension, non-trapping float-to-int, multi-value, bulk
+memory, reference types for `funcref` (tables, `ref.*`, `table.*`), extended constant expressions;
+the JS API: `validate/compile/instantiate/compileStreaming/instantiateStreaming`, `Module`
+(`imports/exports/customSections`), `Instance`, `Memory` (`buffer` replaced and the old one
+detached on grow, from JS or from wasm), `Table`, `Global`, `CompileError/LinkError/RuntimeError`
+(traps -> `RuntimeError`, stack exhaustion -> `RangeError`), i64 <-> BigInt, JS exceptions thrown by
+imports propagate unchanged through wasm frames. Correctness: results match V8 bit for bit on the
+clang-built `numeric.wasm` and on both WhatsApp modules (ML-KEM-1024 key pair from a fixed seed,
+60 url-spoof cases).
+
+Not supported: SIMD (`v128`), threads/atomics/shared memory, exception handling, tail calls, GC
+types, `externref`, memory64, multiple memories; such modules fail with a `CompileError` that names
+the feature. Memories are limited to 32,767 pages (< 2 GiB, the QuickJS ArrayBuffer limit).
+Compilation is synchronous (the promise APIs settle in a microtask). Speed: a tight integer loop
+runs ~500 M wasm instructions/s here (20 M iterations of a ~12-instruction body in 0.46 s);
+ML-KEM-1024 encapsulation takes ~5 ms.
 
 ## Behaviour notes for agents (skill notes)
 
 * Use `--engine native` for scraping, form filling and DOM-level QA where pixels do not matter and
-  RAM does; use the default Chromium engine for screenshots, visual QA, iframes, WebAssembly or
-  anything that must match Chrome rendering.
+  RAM does; use the default Chromium engine for screenshots, visual QA, iframes, Web Workers, wasm
+  SIMD/threads or anything that must match Chrome rendering.
 * `shot`, `pdf`, `record`, `responsive` fail with a clear "no-render" error.
 * Dialogs (`alert/confirm/prompt`) never block: they emit `Page.javascriptDialogOpening/Closed`
   and return accept/default (or the answer set with `Page.handleJavaScriptDialog`).
@@ -165,4 +245,7 @@ no governor, keeper or zygote. `slimium mem` reports its PSS/RSS/USS and the JS 
 
 * `tests/native.sh` (`make test-native`): 47 checks through the slimium CLI and MCP against the
   fixture server (`bench/native/fixture.py`, ports 9658/9659/8681 by default).
+* `tests/native_wasm.sh` (also in `make test-native` and `make test`): 26 WebAssembly checks
+  against `tests/fixtures/wasm/` (ports 9660/8682 by default); `make asan-native CC=clang` builds
+  `build/asan/slimium-native` (run any native suite with `SLIM_NATIVE=` pointing at it).
 * `bench/native/workload.py --engine obscura|native [--site fixture|whatsapp] [--runs 3]`.

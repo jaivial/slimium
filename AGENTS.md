@@ -31,5 +31,8 @@ process tree) on the same workload, and drop-in use as cu's browser (`CU_BROWSER
 - `native/` slimium-native, the opt-in no-render engine (`start --engine native`): C11 core + vendored
   QuickJS-ng (MIT, `native/vendor/quickjs/VENDOR.md`, one documented RAM patch) + `native/js/*.js` DOM
   compiled into `build/slimium-native`. TLS/AES come from the system libssl/libcrypto via dlopen (runtime
-  only, see docs/NATIVE.md). Tests: `tests/native.sh`; benchmark: `bench/native/`.
+  only, see docs/NATIVE.md). WebAssembly runs on our own small interpreter (`native/wasm.c`, C11, libc
+  only; no vendored runtime) behind the JS API in `native/ne_wasm.c` + `native/js/wasm_api.js`, which
+  is compiled only when a page first reads `WebAssembly`. Tests: `tests/native.sh`,
+  `tests/native_wasm.sh`; benchmark: `bench/native/`.
 - `bench/` RAM benchmark (stock vs slimium). `tests/` functional tests (shell + C), `tests/cu/` cu-slim tests.
