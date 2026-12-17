@@ -13,3 +13,12 @@ QuickJS-ng is the smallest maintained C engine with modern syntax (classes, asyn
 chaining, BigInt, Proxy, modules). Alternatives considered: Bellard's QuickJS 2025-04 (similar size,
 fewer web-compat fixes), mquickjs (ES5 subset: cannot parse modern bundles), Duktape/Elk/mjs (ES5
 or smaller subsets). See docs/NATIVE.md.
+
+## Local patch (the only one)
+
+`quickjs.c` keeps a copy of every function's source text for `Function.prototype.toString`;
+nested functions duplicate their parents' text, so a multi-megabyte bundle costs several times
+its size. `int js_fn_source_max` (added near the includes, default `-1` = upstream behaviour)
+skips storing the text of functions longer than N bytes; their `toString()` returns the
+`function name() { [native code] }` form. slimium-native sets it from `SLIM_NATIVE_FN_SOURCE`
+(default 256 here; see ne_page.c). Search for `slimium-native` in quickjs.c to see the three guarded sites.

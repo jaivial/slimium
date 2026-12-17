@@ -2,6 +2,9 @@
  * listener, initial tab, main loop. */
 #include "ne.h"
 #include <errno.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +90,12 @@ int main(int argc, char **argv) {
         else if (a[0] != '-') url = a;
     }
     if (ne_udd) mkdir_p(ne_udd, 0700);
+#ifdef __GLIBC__
+    /* big transient buffers (scripts, responses) come from mmap and go back to the kernel on free */
+    mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    mallopt(M_ARENA_MAX, 1);
+#endif
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_term;
@@ -100,7 +109,6 @@ int main(int argc, char **argv) {
     if (strcmp(url, "about:blank")) page_navigate(p, url, "GET", NULL, 0, NULL, 0);
     while (!ne_quit) if (loop_run_once(-1) < 0 && errno != EINTR) break;
     while (ne_pages) page_close(ne_pages);
-    ne_hexid((char[33]){0});
     jar_save(page_jar(NULL));
     return 0;
 }

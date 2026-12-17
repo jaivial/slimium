@@ -140,3 +140,61 @@ void tls_free(ne_tls *t) {
     L.free_(t->s);
     free(t);
 }
+
+/* ---- libcrypto (same library libssl uses): AES for crypto.subtle ---- */
+typedef void EVP_CIPHER_CTX; typedef void EVP_CIPHER;
+static struct {
+    int tried, ok;
+    EVP_CIPHER_CTX *(*ctx_new)(void);
+    void (*ctx_free)(EVP_CIPHER_CTX *);
+    int (*init)(EVP_CIPHER_CTX *, const EVP_CIPHER *, void *, const unsigned char *, const unsigned char *, int);
+    int (*update)(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+    int (*final)(EVP_CIPHER_CTX *, unsigned char *, int *);
+    int (*ctrl)(EVP_CIPHER_CTX *, int, int, void *);
+    int (*padding)(EVP_CIPHER_CTX *, int);
+    const EVP_CIPHER *(*cipher[3][3])(void);   /* [gcm,cbc,ctr][128,192,256] */
+} X;
+static int crypto_load(void) {
+    if (X.tried) return X.ok;
+    X.tried = 1;
+    void *h = NULL;
+    const char *names[] = {"libcrypto.so.3", "libcrypto.so", "libcrypto.so.4", NULL};
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 0;
+#define XS(f, n) do { *(void **)&X.f = dlsym(h, n); if (!X.f) return 0; } while (0)
+    XS(ctx_new, "EVP_CIPHER_CTX_new"); XS(ctx_free, "EVP_CIPHER_CTX_free"); XS(init, "EVP_CipherInit_ex");
+    XS(update, "EVP_CipherUpdate"); XS(final, "EVP_CipherFinal_ex"); XS(ctrl, "EVP_CIPHER_CTX_ctrl"); XS(padding, "EVP_CIPHER_CTX_set_padding");
+    static const char *cn[3][3] = {{"EVP_aes_128_gcm", "EVP_aes_192_gcm", "EVP_aes_256_gcm"}, {"EVP_aes_128_cbc", "EVP_aes_192_cbc", "EVP_aes_256_cbc"}, {"EVP_aes_128_ctr", "EVP_aes_192_ctr", "EVP_aes_256_ctr"}};
+    for (int m = 0; m < 3; m++) for (int k = 0; k < 3; k++) { *(void **)&X.cipher[m][k] = dlsym(h, cn[m][k]); if (!X.cipher[m][k]) return 0; }
+#undef XS
+    X.ok = 1;
+    return 1;
+}
+
+/* mode 0 gcm, 1 cbc (PKCS#7), 2 ctr. Returns malloc'd output (gcm encrypt appends the tag), or NULL. */
+unsigned char *ne_aes(int mode, int enc, const unsigned char *key, size_t kl, const unsigned char *iv, size_t ivl,
+                      const unsigned char *in, size_t n, const unsigned char *aad, size_t al, int taglen, size_t *outl, const char **err) {
+    *err = NULL;
+    if (!crypto_load()) { *err = "AES unavailable (no libcrypto)"; return NULL; }
+    int ki = kl == 16 ? 0 : kl == 24 ? 1 : kl == 32 ? 2 : -1;
+    if (ki < 0 || mode < 0 || mode > 2) { *err = "bad AES key length"; return NULL; }
+    if (mode == 0 && !enc && n < (size_t)taglen) { *err = "ciphertext too short"; return NULL; }
+    EVP_CIPHER_CTX *c = X.ctx_new();
+    if (!c) { *err = "EVP_CIPHER_CTX_new"; return NULL; }
+    unsigned char *out = xmalloc(n + 32);
+    int ok = X.init(c, X.cipher[mode][ki](), NULL, NULL, NULL, enc) == 1;
+    if (ok && mode == 0) ok = X.ctrl(c, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, (int)ivl, NULL) == 1;
+    if (ok) ok = X.init(c, NULL, NULL, key, iv, enc) == 1;
+    if (ok && mode == 1) X.padding(c, 1);
+    int len = 0, total = 0;
+    size_t body = mode == 0 && !enc ? n - (size_t)taglen : n;
+    if (ok && mode == 0 && al) ok = X.update(c, NULL, &len, aad, (int)al) == 1;
+    if (ok) { ok = X.update(c, out, &len, in, (int)body) == 1; total = len; }
+    if (ok && mode == 0 && !enc) ok = X.ctrl(c, 0x11 /* EVP_CTRL_GCM_SET_TAG */, taglen, (void *)(in + body)) == 1;
+    if (ok) { ok = X.final(c, out + total, &len) == 1; total += len; }
+    if (ok && mode == 0 && enc) { ok = X.ctrl(c, 0x10 /* EVP_CTRL_GCM_GET_TAG */, taglen, out + total) == 1; total += taglen; }
+    X.ctx_free(c);
+    if (!ok) { free(out); *err = mode == 0 && !enc ? "OperationError: authentication failed" : "OperationError"; return NULL; }
+    *outl = (size_t)total;
+    return out;
+}

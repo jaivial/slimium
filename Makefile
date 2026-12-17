@@ -44,7 +44,7 @@ NATIVE_BIN := $(BUILD)/slimium-native
 NATIVE_SRCS := $(wildcard native/*.c)
 NATIVE_QJS := quickjs libregexp libunicode dtoa
 NATIVE_LIB := util json b64 crypto
-NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_page.js native/js/dom_tail.js
+NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_intl.js native/js/dom_idb.js native/js/dom_page.js native/js/dom_tail.js
 NATIVE_OBJS := $(NATIVE_SRCS:native/%.c=$(BUILD)/native/%.o) $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o) $(NATIVE_LIB:%=$(BUILD)/native/lib/%.o) $(BUILD)/native/dom_js.o
 QJS_CFLAGS := -std=gnu11 -D_GNU_SOURCE -w -Os -pipe -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 native: $(NATIVE_BIN)

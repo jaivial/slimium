@@ -803,7 +803,7 @@ function prepareScript(el) {
 }
 function finishScript(e) {
   setTimeout(() => {
-    if (e.res.ok) { runScript(e.el, e.res.text, e.url, e.kind); fire(e.el, 'load'); }
+    if (e.res.ok) { const t = e.res.text; e.res.text = null; e.p = null; runScript(e.el, t, e.url, e.kind); fire(e.el, 'load'); }
     else fire(e.el, 'error');
     unblock(e.bk);
   }, 0);
@@ -967,7 +967,7 @@ G.__ne_boot = function (info) {
   const deferred = [];
   for (const q of queue) {
     q.el._started = true;
-    if (q.async && q.p) { const bk = block('async ' + q.url); q.p.then(r => setTimeout(() => { if (r.ok) { runScript(q.el, r.text, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error'); unblock(bk); }, 0)); }
+    if (q.async && q.p) { const bk = block('async ' + q.url); q.p.then(r => setTimeout(() => { if (r.ok) { const t = r.text; r.text = null; q.p = null; runScript(q.el, t, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error'); unblock(bk); }, 0)); }
   }
   PENDING_SCRIPTS = queue.filter(q => !q.async).map(q => q);
   const runNext = async () => {
@@ -1004,8 +1004,9 @@ G.__ne_boot = function (info) {
     await tick();
     if (q.p) {
       const r = await q.p;
+      q.p = null;
       await tick();
-      if (r.ok) { runScript(q.el, r.text, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error');
+      if (r.ok) { const t = r.text; r.text = null; runScript(q.el, t, q.url, q.kind); fire(q.el, 'load'); } else fire(q.el, 'error');
     } else runScript(q.el, q.el.text, DOC._url, q.kind);
   }
   runNext().catch(e => W.reportError(e));

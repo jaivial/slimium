@@ -195,8 +195,9 @@ def interact_fixture(ws, sid, log):
 
 def workload_whatsapp(ws, sid, url, log):
     ws.call("Page.navigate", {"url": url}, sid, 60)
-    q = ("(function(){var b=[...document.querySelectorAll('button,[role=button],a,span,div')].find(function(e){"
-         "return /log in with phone number|iniciar sesi.n con (el )?n.mero de tel.fono/i.test((e.textContent||'').trim())&&e.children.length<4});return b?b.textContent.trim():''})()")
+    q = ("(function(){var b=[...document.querySelectorAll('button,[role=button],a,span,div')].reverse().find(function(e){"
+         "return /^(log in with phone number|link with phone number instead\\.?)$/i.test((e.textContent||'').trim())});"
+         "if(b){var c=b.closest('button,[role=button],a');if(c)b=c}return b?b.textContent.trim():''})()")
     log["qr_page"] = wait_for(ws, sid, q, 30000)
     log["title"] = ev(ws, sid, "document.title")
     log["body_len"] = ev(ws, sid, "document.body?document.body.innerText.length:0")

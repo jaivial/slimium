@@ -336,22 +336,89 @@ G.atob = function (s) {
 /* ================= crypto ================= */
 const toBuf = d => d instanceof ArrayBuffer ? d : ArrayBuffer.isView(d) ? d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) : new TextEncoder().encode(String(d)).buffer;
 class CryptoKey { constructor(type, alg, usages, raw, ext) { this.type = type; this.algorithm = alg; this.usages = usages; this.extractable = !!ext; hide(this, '_raw', raw); } }
+const u8 = d => new Uint8Array(toBuf(d));
+const cat = (...a) => { let n = 0; for (const x of a) n += x.length; const o = new Uint8Array(n); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+const hashOf = h => String(typeof h === 'string' ? h : h && h.name || 'SHA-256').toUpperCase();
+const hashLen = h => ({'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64})[hashOf(h)] || 32;
+const algName = a => { const n = String(typeof a === 'string' ? a : a && a.name).toUpperCase(); return ({'AES-GCM': 'AES-GCM', 'AES-CBC': 'AES-CBC', 'AES-CTR': 'AES-CTR', 'AES-KW': 'AES-KW', HMAC: 'HMAC', HKDF: 'HKDF', PBKDF2: 'PBKDF2'})[n] || n; };
+const notSup = what => Promise.reject(DOMEx('slimium-native: crypto.subtle ' + what + ' is not supported', 'NotSupportedError'));
+const b64u = b => NE.b64enc(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = s => NE.b64dec(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4));
+const hmac = (h, k, m) => new Uint8Array(NE.hmac(hashOf(h), k.buffer.slice(k.byteOffset, k.byteOffset + k.byteLength), m.buffer.slice(m.byteOffset, m.byteOffset + m.byteLength)));
+function hkdf(h, ikm, salt, info, len) {
+  const hl = hashLen(h);
+  const prk = hmac(h, salt && salt.length ? salt : new Uint8Array(hl), ikm);
+  const out = new Uint8Array(len);
+  let t = new Uint8Array(0), o = 0;
+  for (let i = 1; o < len; i++) { t = hmac(h, prk, cat(t, info, new Uint8Array([i]))); out.set(t.subarray(0, Math.min(t.length, len - o)), o); o += t.length; }
+  return out;
+}
+function pbkdf2(h, pw, salt, iter, len) {
+  const hl = hashLen(h), out = new Uint8Array(len);
+  for (let blk = 1, o = 0; o < len; blk++) {
+    let u = hmac(h, pw, cat(salt, new Uint8Array([blk >>> 24, (blk >>> 16) & 255, (blk >>> 8) & 255, blk & 255])));
+    const t = u.slice();
+    for (let i = 1; i < iter; i++) { u = hmac(h, pw, u); for (let k = 0; k < hl; k++) t[k] ^= u[k]; }
+    out.set(t.subarray(0, Math.min(hl, len - o)), o); o += hl;
+  }
+  return out;
+}
+function mkKey(alg, raw, ext, usages) {
+  const n = algName(alg);
+  let a;
+  if (n.startsWith('AES-')) { if (![16, 24, 32].includes(raw.length)) throw DOMEx('AES key data must be 128 or 256 bits', 'DataError'); a = {name: n, length: raw.length * 8}; }
+  else if (n === 'HMAC') a = {name: n, hash: {name: hashOf(alg.hash)}, length: raw.length * 8};
+  else if (n === 'HKDF' || n === 'PBKDF2') a = {name: n};
+  else throw DOMEx('slimium-native: crypto.subtle key algorithm ' + n + ' is not supported', 'NotSupportedError');
+  return new CryptoKey('secret', a, [...(usages || [])], raw.slice().buffer, ext);
+}
+function aesArgs(alg, key, data, enc) {
+  const n = algName(alg);
+  if (key.algorithm.name !== n) throw DOMEx('The requested operation is not valid for the provided key', 'InvalidAccessError');
+  const mode = n === 'AES-GCM' ? 0 : n === 'AES-CBC' ? 1 : n === 'AES-CTR' ? 2 : -1;
+  if (mode < 0) throw DOMEx('slimium-native: ' + n + ' encryption is not supported', 'NotSupportedError');
+  const iv = toBuf(mode === 2 ? alg.counter : alg.iv);
+  return NE.aes(mode, enc, key._raw, iv, toBuf(data), alg.additionalData ? toBuf(alg.additionalData) : null, mode === 0 ? (alg.tagLength || 128) / 8 : 0);
+}
 const subtle = {
   digest(alg, data) { const n = typeof alg === 'string' ? alg : alg.name; try { return Promise.resolve(NE.digest(n, toBuf(data))); } catch (e) { return Promise.reject(DOMEx('Algorithm: Unrecognized name ' + n, 'NotSupportedError')); } },
-  importKey(fmt, data, alg, ext, usages) {
-    const n = (typeof alg === 'string' ? alg : alg.name).toUpperCase();
-    if (fmt === 'raw' && n === 'HMAC') return Promise.resolve(new CryptoKey('secret', {name: 'HMAC', hash: alg.hash || {name: 'SHA-256'}}, usages, toBuf(data), ext));
-    return Promise.reject(DOMEx('slimium-native: crypto.subtle.importKey(' + fmt + ', ' + n + ') is not supported', 'NotSupportedError'));
+  async importKey(fmt, data, alg, ext, usages) {
+    let raw;
+    if (fmt === 'raw') raw = u8(data);
+    else if (fmt === 'jwk' && data && data.kty === 'oct') raw = new Uint8Array(unb64u(data.k));
+    else return notSup('importKey(' + fmt + ', ' + algName(alg) + ')');
+    return mkKey(alg, raw, ext, usages);
   },
-  sign(alg, key, data) {
-    const n = (typeof alg === 'string' ? alg : alg.name).toUpperCase();
-    if (n === 'HMAC' && key._raw) return Promise.resolve(NE.hmac256(key._raw, toBuf(data)));
-    return Promise.reject(DOMEx('slimium-native: crypto.subtle.sign(' + n + ') is not supported', 'NotSupportedError'));
+  async exportKey(fmt, key) {
+    if (!key.extractable) throw DOMEx('key is not extractable', 'InvalidAccessError');
+    if (fmt === 'raw') return key._raw.slice(0);
+    if (fmt === 'jwk') return {kty: 'oct', k: b64u(key._raw), ext: true, key_ops: key.usages, alg: key.algorithm.name === 'HMAC' ? 'HS' + key.algorithm.hash.name.slice(4) : 'A' + key.algorithm.length + key.algorithm.name.slice(4)};
+    return notSup('exportKey(' + fmt + ')');
   },
-  async verify(alg, key, sig, data) { const s = new Uint8Array(await this.sign(alg, key, data)); const g = new Uint8Array(toBuf(sig)); return s.length === g.length && s.every((x, i) => x === g[i]); },
+  async generateKey(alg, ext, usages) {
+    const n = algName(alg);
+    if (n.startsWith('AES-')) return mkKey(alg, new Uint8Array(NE.random((alg.length || 256) / 8)), ext, usages);
+    if (n === 'HMAC') return mkKey(alg, new Uint8Array(NE.random(alg.length ? alg.length / 8 : (hashOf(alg.hash) === 'SHA-384' || hashOf(alg.hash) === 'SHA-512' ? 128 : 64))), ext, usages);
+    return notSup('generateKey(' + n + ')');
+  },
+  async sign(alg, key, data) { if (algName(alg) !== 'HMAC') return notSup('sign(' + algName(alg) + ')'); return hmac(key.algorithm.hash, new Uint8Array(key._raw), u8(data)).buffer; },
+  async verify(alg, key, sig, data) { const s = new Uint8Array(await this.sign(alg, key, data)); const g = u8(sig); return s.length === g.length && s.every((x, i) => x === g[i]); },
+  async encrypt(alg, key, data) { try { return aesArgs(alg, key, data, true); } catch (e) { throw e instanceof DOMException ? e : DOMEx(String(e.message || e), 'OperationError'); } },
+  async decrypt(alg, key, data) { try { return aesArgs(alg, key, data, false); } catch (e) { throw e instanceof DOMException ? e : DOMEx(String(e.message || e).replace(/^OperationError: /, ''), 'OperationError'); } },
+  async deriveBits(alg, key, length) {
+    const n = algName(alg), raw = new Uint8Array(key._raw), len = (length || 256) / 8;
+    if (n === 'HKDF') return hkdf(alg.hash, raw, u8(alg.salt || new Uint8Array(0)), u8(alg.info || new Uint8Array(0)), len).buffer;
+    if (n === 'PBKDF2') return pbkdf2(alg.hash, raw, u8(alg.salt), alg.iterations | 0, len).buffer;
+    return notSup('deriveBits(' + n + ')');
+  },
+  async deriveKey(alg, key, dAlg, ext, usages) {
+    const dn = algName(dAlg);
+    const bits = dn === 'HMAC' ? (dAlg.length || hashLen(dAlg.hash) * 8) : (dAlg.length || 256);
+    const raw = new Uint8Array(await this.deriveBits(alg, key, bits));
+    return mkKey(dAlg, raw, ext, usages);
+  },
+  wrapKey() { return notSup('wrapKey'); }, unwrapKey() { return notSup('unwrapKey'); },
 };
-for (const k of ['encrypt', 'decrypt', 'generateKey', 'deriveKey', 'deriveBits', 'exportKey', 'wrapKey', 'unwrapKey'])
-  subtle[k] = () => Promise.reject(DOMEx('slimium-native: crypto.subtle.' + k + ' is not supported (no-render engine, no WebCrypto backend)', 'NotSupportedError'));
 G.crypto = {
   getRandomValues(a) {
     if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array) throw DOMEx("Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type 'Float32Array', which is not an integer array type.", 'TypeMismatchError');
@@ -865,6 +932,7 @@ G.performance = {
   toJSON() { return {timeOrigin: EPOCH0}; },
   addEventListener() {}, removeEventListener() {}, eventCounts: new Map(),
 };
+G.__ne_mem = () => NE.memory();
 G.__ne_perfMark = k => { G.performance.timing[k] = Date.now(); };
 G.PerformanceObserver = class PerformanceObserver { constructor(cb) { this.cb = cb; } observe() {} disconnect() {} takeRecords() { return []; } static get supportedEntryTypes() { return ['mark', 'measure', 'navigation', 'resource']; } };
 G.PerformanceEntry = function PerformanceEntry() {}; G.PerformanceMark = function PerformanceMark() {}; G.PerformanceNavigationTiming = function PerformanceNavigationTiming() {}; G.PerformanceResourceTiming = function PerformanceResourceTiming() {};
@@ -1108,7 +1176,7 @@ G.DOMRectReadOnly = G.DOMRect; G.DOMRectList = Array;
 G.DOMPoint = class DOMPoint { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, {x, y, z, w}); } }; G.DOMPointReadOnly = G.DOMPoint;
 G.DOMMatrix = class DOMMatrix { constructor() { Object.assign(this, {a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, m11: 1, m12: 0, m21: 0, m22: 1, m41: 0, m42: 0, is2D: true, isIdentity: true}); } multiply() { return this; } translate() { return this; } scale() { return this; } rotate() { return this; } inverse() { return this; } transformPoint(p) { return p; } toString() { return 'matrix(1, 0, 0, 1, 0, 0)'; } };
 G.DOMMatrixReadOnly = G.DOMMatrix; G.WebKitCSSMatrix = G.DOMMatrix;
-G.DOMStringMap = function DOMStringMap() {}; G.DOMStringList = Array;
+G.DOMStringList = Array;
 G.DOMImplementation = function DOMImplementation() {};
 G.matchMedia = q => G.__ne_css.matchMedia(String(q));
 G.alert = msg => { dialog('alert', msg); };
@@ -1133,7 +1201,25 @@ G.moveTo = G.moveBy = G.resizeTo = G.resizeBy = () => {};
 G.captureEvents = G.releaseEvents = () => {};
 G.getComputedStyle = (el, pseudo) => G.__ne_css.computed(el, pseudo);
 G.indexedDB = undefined;
-G.caches = {open() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); }, match() { return Promise.resolve(undefined); }, has() { return Promise.resolve(false); }, keys() { return Promise.resolve([]); }, delete() { return Promise.resolve(false); }};
+/* Cache API in memory (per document) */
+class Cache {
+  constructor() { hide(this, '_e', []); }
+  _key(r) { return (r instanceof Request ? r.url : new URL(String(r), DOC_URL).href).replace(/#.*$/, ''); }
+  async match(r, o) { const k = this._key(r); const ign = o && o.ignoreSearch; const e = this._e.find(x => ign ? x[0].split('?')[0] === k.split('?')[0] : x[0] === k); return e ? e[1].clone() : undefined; }
+  async matchAll(r, o) { if (r === undefined) return this._e.map(x => x[1].clone()); const k = this._key(r); return this._e.filter(x => x[0] === k).map(x => x[1].clone()); }
+  async put(r, res) { const k = this._key(r); const u = await res.clone().arrayBuffer(); const c = new Response(u, {status: res.status, statusText: res.statusText, headers: res.headers}); c._url = res.url || k; this._e = this._e.filter(x => x[0] !== k); this._e.push([k, c]); }
+  async add(r) { const res = await G.fetch(r); if (!res.ok) throw new TypeError('Request failed'); await this.put(r, res); }
+  async addAll(rs) { for (const r of rs) await this.add(r); }
+  async delete(r) { const k = this._key(r); const n = this._e.length; this._e = this._e.filter(x => x[0] !== k); return n !== this._e.length; }
+  async keys() { return this._e.map(x => new Request(x[0])); }
+}
+const CACHES = new Map();
+G.caches = {
+  async open(n) { n = String(n); if (!CACHES.has(n)) CACHES.set(n, new Cache()); return CACHES.get(n); },
+  async match(r, o) { for (const c of CACHES.values()) { const m = await c.match(r, o); if (m) return m; } return undefined; },
+  async has(n) { return CACHES.has(String(n)); }, async keys() { return [...CACHES.keys()]; }, async delete(n) { return CACHES.delete(String(n)); },
+};
+G.Cache = Cache; G.CacheStorage = function CacheStorage() {};
 G.isSecureContext = true; G.crossOriginIsolated = false; G.originAgentCluster = false;
 G.name = ''; G.status = ''; G.closed = false; G.length = 0; G.opener = null; G.frameElement = null;
 G.external = {AddSearchProvider() {}, IsSearchProviderInstalled() {}};

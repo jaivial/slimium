@@ -37,6 +37,9 @@ short tls_want(ne_tls *t);                  /* POLLIN/POLLOUT wanted after -2/0 
 int  tls_pending(ne_tls *t);
 void tls_free(ne_tls *t);
 const char *tls_error(void);
+unsigned char *ne_aes(int mode, int enc, const unsigned char *key, size_t kl, const unsigned char *iv, size_t ivl,
+                      const unsigned char *in, size_t n, const unsigned char *aad, size_t al, int taglen, size_t *outl, const char **err);
+void ne_hmac(const char *alg, const unsigned char *k, size_t kl, const unsigned char *m, size_t ml, unsigned char *out, size_t *outl);
 
 /* ---- URL ---- */
 typedef struct {

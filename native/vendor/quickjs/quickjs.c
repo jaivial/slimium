@@ -74,6 +74,11 @@
 // the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
 #if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
 #include "quickjs-c-atomics.h"
+
+/* slimium-native patch: functions whose source text is longer than this are compiled
+   without keeping the text (Function.prototype.toString falls back to the native form).
+   -1 keeps everything (upstream behaviour). */
+int js_fn_source_max = -1;
 #define CONFIG_ATOMICS
 #endif
 
@@ -25984,9 +25989,14 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     /* store the class source code in the constructor. */
     js_free(ctx, ctor_fd->source);
     ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
-        goto fail;
+    ctor_fd->source = NULL;
+    if (js_fn_source_max >= 0 && ctor_fd->source_len > js_fn_source_max) {
+        ctor_fd->source_len = 0;
+    } else {
+        ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
+        if (!ctor_fd->source)
+            goto fail;
+    }
 
     /* consume the '}' */
     if (next_token(s))
@@ -37847,9 +37857,14 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
             fd->source_len = s->last_ptr - ptr;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
-                goto fail;
+            /* slimium-native: large function sources are not kept (RAM); see VENDOR.md */
+            if (js_fn_source_max >= 0 && fd->source_len > js_fn_source_max) {
+                fd->source_len = 0;
+            } else {
+                fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+                if (!fd->source)
+                    goto fail;
+            }
 
             goto done;
         }
@@ -37885,9 +37900,14 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
         /* save the function source code */
         fd->source_len = s->buf_ptr - ptr;
-        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-        if (!fd->source)
-            goto fail;
+        /* slimium-native: large function sources are not kept (RAM); see VENDOR.md */
+        if (js_fn_source_max >= 0 && fd->source_len > js_fn_source_max) {
+            fd->source_len = 0;
+        } else {
+            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+            if (!fd->source)
+                goto fail;
+        }
 
         if (next_token(s)) {
             /* consume the '}' */

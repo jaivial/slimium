@@ -632,6 +632,16 @@ static void req_build(hreq *r) {
     url_free(&u);
 }
 
+static int utf8_ok(const unsigned char *u, size_t n) {
+    for (size_t i = 0; i < n;) {
+        unsigned c = u[i];
+        int l = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (!l || i + (size_t)l > n) return 0;
+        for (int k = 1; k < l; k++) if ((u[i + k] & 0xC0) != 0x80) return 0;
+        i += (size_t)l;
+    }
+    return 1;
+}
 static void emit_will_send(hreq *r) {
     if (!r->owner || r->sync) return;
     sbuf b = {0};
@@ -640,7 +650,11 @@ static void emit_will_send(hreq *r) {
     sb_puts(&b, ",\"request\":{\"url\":"); sb_jstrz(&b, r->url);
     sb_puts(&b, ",\"method\":"); sb_jstrz(&b, r->method);
     sb_puts(&b, ",\"headers\":{}");
-    if (r->body_len) { sb_puts(&b, ",\"hasPostData\":true,\"postData\":"); sb_jstr(&b, r->body, r->body_len < 65536 ? r->body_len : 65536); }
+    if (r->body_len) {
+        size_t pl = r->body_len < 65536 ? r->body_len : 65536;
+        sb_puts(&b, ",\"hasPostData\":true");
+        if (utf8_ok((const unsigned char *)r->body, pl)) { sb_puts(&b, ",\"postData\":"); sb_jstr(&b, r->body, pl); }
+    }
     sb_printf(&b, ",\"initialPriority\":\"High\",\"referrerPolicy\":\"strict-origin-when-cross-origin\"},\"timestamp\":%.6f,\"wallTime\":%.3f,\"initiator\":{\"type\":\"other\"},\"redirectHasExtraInfo\":false,\"type\":\"%s\"}",
               ne_now_hr() / 1000.0, now_s(), r->rtype ? r->rtype : "Other");
     net_event(r->owner, "Network.requestWillBeSent", b.p);

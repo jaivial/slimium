@@ -273,6 +273,8 @@ function reflect(K, props) {
 }
 
 /* ---------- HTMLElement ---------- */
+class DOMStringMap {}
+G.DOMStringMap = DOMStringMap;
 class HTMLElement extends Element {
   get style() { if (!this._style) hide(this, '_style', new Proxy(new CSSStyleDeclaration(this), styleProxy)); return this._style; }
   set style(v) { this.setAttribute('style', v); }
@@ -280,7 +282,7 @@ class HTMLElement extends Element {
     if (this._ds) return this._ds;
     const el = this;
     const dk = k => 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
-    const p = new Proxy({}, {
+    const p = new Proxy(Object.create(DOMStringMap.prototype), {
       get(t, k) { if (typeof k !== 'string') return undefined; const v = el.getAttribute(dk(k)); return v === null ? undefined : v; },
       set(t, k, v) { el.setAttribute(dk(k), v); return true; },
       deleteProperty(t, k) { el.removeAttribute(dk(k)); return true; },
