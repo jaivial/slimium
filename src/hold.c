@@ -278,6 +278,8 @@ int hold_spawn(const char *session, int wait_ms) {
 
 int hold_ready(ctx_t *c) {
     if (c->port || !c->have_st || c->hold_none || !hold_enabled()) return 1;
+    /* slimium-native sessions: emulation is applied in the command's own CDP session */
+    if (c->st.profile && !strcmp(c->st.profile, "native")) { c->hold_none = 1; return 1; }
     int gen = -1, pid = hold_owner(c->session, &gen);
     if (!pid) {
         pid = hold_spawn(c->session, 3000);

@@ -434,6 +434,39 @@ static int xvfb_start(const char *session, int w, int h, char *disp, size_t dn) 
     return slim_seterr("no X display in :100-:199 could be started");
 }
 
+/* --engine native|c (or SLIM_ENGINE=native): the no-render slimium-native engine (docs/NATIVE.md) */
+static int is_native_engine(const char *eng) {
+    if (!eng || !*eng) eng = getenv("SLIM_ENGINE");
+    return eng && (!strcmp(eng, "native") || !strcmp(eng, "c") || !strcmp(path_base(eng), "slimium-native"));
+}
+/* SLIM_NATIVE, explicit path, next to this binary, <dir>/build/, then PATH */
+static char *find_native(const char *eng) {
+    const char *env = getenv("SLIM_NATIVE");
+    if (eng && strchr(eng, '/') && access(eng, X_OK) == 0) return xstrdup(eng);
+    if (env && *env) {
+        char *p = find_in_path(env);
+        if (p) return p;
+        slim_seterr("SLIM_NATIVE=%s is not executable", env);
+        return NULL;
+    }
+    char self[PATH_MAX];
+    if (realpath("/proc/self/exe", self)) {
+        char *sl = strrchr(self, '/');
+        if (sl) {
+            *sl = 0;
+            char cand[PATH_MAX + 32];
+            snprintf(cand, sizeof cand, "%s/slimium-native", self);
+            if (access(cand, X_OK) == 0) return xstrdup(cand);
+            snprintf(cand, sizeof cand, "%s/build/slimium-native", self);
+            if (access(cand, X_OK) == 0) return xstrdup(cand);
+        }
+    }
+    char *p = find_in_path("slimium-native");
+    if (p) return p;
+    slim_seterr("slimium-native not found (run make, install it next to slimium, or set SLIM_NATIVE)");
+    return NULL;
+}
+
 /* ---- commands ---- */
 int cmd_start(ctx_t *c, int argc, char **argv) {
     const char *prof = opt_val(c, &argc, argv, "--profile");
@@ -461,13 +494,17 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (!prof || !*prof) prof = "balanced";
     int level = slim_profile_parse(prof);
     if (level < 0) return usage_err(c, "bad --profile '%s' (off|balanced|max)", prof);
+    int native = is_native_engine(eng);
+    if (native && headful) return usage_err(c, "--engine native is a no-render engine: --headful/--xvfb are not available");
+    if (native) gov_on = 0;   /* the governor manages Chromium's cgroups and engine copies */
+    if (native) blind = no_webgl = 0; /* already no-render, no WebGL: the Chromium-only switches do not apply */
     int ww = 0, wh = 0;
     if (win && (sscanf(win, "%dx%d", &ww, &wh) != 2 || ww < 100 || wh < 100 || ww > 16384 || wh > 16384))
         return usage_err(c, "bad --window '%s' (WxH)", win);
     const char *user_env = getenv("SLIM_USER_PROFILE");
     if (!user && user_env && *user_env) user = user_env;
     char default_user[65];
-    if (!user && !udd) {
+    if (!user && !udd && !native) {
         char *selected = NULL;
         int dr = userprof_default(&selected);
         if (dr < 0) return -1;
@@ -504,8 +541,9 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     }
 
     char *engine = NULL;
-    if (want_headless_shell(!headful, user != NULL && !blind, eng)) engine = slim_find_headless_engine();
-    if (!engine) engine = slim_find_engine(eng, 1);
+    if (native) engine = find_native(eng);
+    else if (want_headless_shell(!headful, user != NULL && !blind, eng)) engine = slim_find_headless_engine();
+    if (!engine && !native) engine = slim_find_engine(eng, 1);
     if (!engine) return -1;
     if (blind) {
         const char *exe = path_base(engine);
@@ -524,17 +562,18 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     } else if (udd) sb_puts(&ud, udd);
     else {
         const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-        if (x && *x == '/') sb_printf(&ud, "%s/slimium/%s", x, c->session);
-        else if (h && *h) sb_printf(&ud, "%s/.local/share/slimium/%s", h, c->session);
-        else sb_printf(&ud, "/tmp/slimium-%u-data/%s", (unsigned)getuid(), c->session);
+        const char *sfx = native ? "-native" : "";
+        if (x && *x == '/') sb_printf(&ud, "%s/slimium/%s%s", x, c->session, sfx);
+        else if (h && *h) sb_printf(&ud, "%s/.local/share/slimium/%s%s", h, c->session, sfx);
+        else sb_printf(&ud, "/tmp/slimium-%u-data/%s%s", (unsigned)getuid(), c->session, sfx);
     }
     if (mkdir_p(ud.p, 0700)) { free(engine); sb_free(&ud); return -1; }
     char rud[PATH_MAX];
     if (!realpath(ud.p, rud)) snprintf(rud, sizeof rud, "%s", ud.p);
     sb_free(&ud);
-    if (user && userprof_check_idle(user)) { free(engine); return -1; }
+    if (user && !native && userprof_check_idle(user)) { free(engine); return -1; }
     char store[32] = "", a_store[64];
-    if (user) {
+    if (user && !native) {
         if (userprof_launch_store(user, store, sizeof store)) { free(engine); return -1; }
         snprintf(a_store, sizeof a_store, "--password-store=%s", store);
     }
@@ -544,7 +583,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         if (!strcmp(argv[i], "--restore-last-session")) keep_session_tabs = 1;
     char ua_arg[2080], lang_arg[160];
     int have_ua = 0, have_lang = 0;
-    if (user) {
+    if (user && !native) {
         userprof_t up;
         if (userprof_load(user, &up)) { free(engine); return -1; }
         if (up.ua && *up.ua) {
@@ -589,7 +628,15 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     }
     args[n++] = "about:blank";
     args[n] = NULL;
-    char **av = slim_profile_merge_argv(level, engine, n, args);
+    char **av;
+    if (native) {
+        /* only the switches slimium-native reads (it ignores Chromium's anyway) */
+        av = xmalloc(sizeof *av * (size_t)(argc + 4));
+        int k = 0;
+        av[k++] = engine; av[k++] = a_port; av[k++] = a_udd;
+        for (int i = 0; i < argc; i++) av[k++] = argv[i];
+        av[k] = NULL;
+    } else av = slim_profile_merge_argv(level, engine, n, args);
     if (!av) { free(args); free(engine); return slim_seterr("out of memory"); }
 
     char disp[16] = "";
@@ -635,7 +682,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         }
         sleep_ms(50);
     }
-    if (user && !keep_session_tabs && prune_restored_tabs(wsurl, c->timeout)) {
+    if (user && !native && !keep_session_tabs && prune_restored_tabs(wsurl, c->timeout)) {
         kill(-pid, SIGTERM);
         if (!wait_gone(pid, 2000)) kill(-pid, SIGKILL);
         waitpid(pid, NULL, 0);
@@ -647,7 +694,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     s.pid = (int)pid; s.port = port; s.headless = !headful;
     s.blind = blind; s.no_webgl = no_webgl;
     s.ws = wsurl;
-    s.profile = xstrdup(prof);
+    s.profile = xstrdup(native ? "native" : prof);
     if (user) s.user = xstrdup(user);
     s.udd = xstrdup(rud);
     s.engine = engine;
@@ -655,15 +702,15 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     int r = state_save(&s);
     if (r) { kill(-pid, SIGTERM); state_free(&s); return -1; }
     pid_t gpid = gov_on ? slim_gov_spawn(pid, port, rud, 0) : 0;
-    int kpid = hold_spawn(c->session, 3000);
-    out_t(c, "started session %s: pid %d port %d profile %s%s", s.name, s.pid, port, prof, headful ? " (headful)" : "");
+    int kpid = native ? 0 : hold_spawn(c->session, 3000);   /* the keeper drives Chromium emulation */
+    out_t(c, "started session %s: pid %d port %d profile %s%s", s.name, s.pid, port, native ? "native (no-render engine)" : prof, headful ? " (headful)" : "");
     if (gpid > 0) out_t(c, ", governor pid %d", (int)gpid);
     if (kpid > 0) out_t(c, ", keeper pid %d", kpid);
     out_i(c, "keeper", kpid);
     if (user) out_t(c, " user %s", user);
     out_i(c, "governor", gpid > 0 ? gpid : 0);
     out_s(c, "session", s.name); out_i(c, "pid", s.pid); out_i(c, "port", port);
-    out_s(c, "ws", s.ws); out_s(c, "profile", prof);
+    out_s(c, "ws", s.ws); out_s(c, "profile", native ? "native" : prof); out_b(c, "native", native);
     if (user) { out_s(c, "user", user); out_s(c, "password_store", store); }
     out_s(c, "user_data_dir", rud);
     out_b(c, "headless", !headful); out_s(c, "engine", engine); out_s(c, "log", logp);

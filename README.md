@@ -71,6 +71,18 @@ collects once the browser is quiet for 30 s or has grown, not between an agent's
 
 See AGENTS.md for the rules and layout.
 
+## No-render engine (`--engine native`)
+
+`slimium start --engine native` swaps Chromium for **slimium-native**: one C11 process with an
+embedded QuickJS-ng that runs page JavaScript against its own DOM and speaks the DevTools subset
+slimium uses (nav, eval, text/html, snapshot, click/type/fill/press, wait, cookies, storage, tabs,
+console, network events). No pixels (screenshots/PDF fail with a clear error), no iframes'
+documents, no workers or WebAssembly. Measured against Obscura v0.2.9 no-render on the same CDP
+workload: local fixture 6.6 MB vs 43.6 MB loaded (9.3 vs 51.7 MB peak); web.whatsapp.com login
+72.8 MB vs 86.1 MB while reaching the QR handshake and the phone-number form that Obscura does not.
+Details, CDP contract and limits: [docs/NATIVE.md](docs/NATIVE.md). MCP: `browser_start
+{"engine":"native"}`.
+
 ## Build
 
 ```sh
@@ -78,7 +90,9 @@ make                 # ./slimium (+ ./slimium-chrome symlink); C11, libc only, g
 make test            # unit, functional, governor, profiles, interaction, media, protocol and MCP suites
 make test-cu         # isolated cu-slim CLI + native MCP integration (ports 8790/9390)
 make test-asan       # same under AddressSanitizer/UBSan/LeakSanitizer (host libasan or Flatpak SDK gcc)
-make install         # PREFIX=~/.local -> ~/.local/bin/slimium + slimium-chrome symlink
+make install         # PREFIX=~/.local -> ~/.local/bin/slimium + slimium-chrome symlink (+ slimium-native)
+make test-native     # tests/native.sh: the no-render engine through the CLI and MCP (docs/NATIVE.md)
+make NATIVE=0        # skip building build/slimium-native (vendored QuickJS-ng, ~1 MB)
 ```
 
 ## Usage
@@ -125,7 +139,7 @@ Exit codes: 0 ok, 1 error (one line on stderr), 2 usage error. `SLIM_DEBUG=1` tr
 
 | command | |
 |---|---|
-| `start [--profile off\|balanced\|max] [--no-webgl] [--blind] [--headful] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; with the memory governor, own systemd scope and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
+| `start [--profile off\|balanced\|max] [--no-webgl] [--blind] [--headful] [--user-data-dir D] [--engine PATH\|native] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; with the memory governor, own systemd scope and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
 | `stop` | Browser.close, then SIGTERM/SIGKILL of the browser's own process group; attached sessions are only forgotten |
 | `status` | alive, pid, port, browser, profile, tabs, procs/pss/rss/uss of the process tree |
 | `attach --port N` | adopt an existing browser (e.g. one cu started) as a session; never killed by `stop` |

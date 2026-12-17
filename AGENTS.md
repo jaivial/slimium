@@ -28,4 +28,8 @@ process tree) on the same workload, and drop-in use as cu's browser (`CU_BROWSER
 - `src/mem.c|h`      PSS/RSS accounting of a process tree via /proc/<pid>/smaps_rollup. Owner: memory track.
 - `src/ws.c|h`, `src/json.c|h`, `src/b64.c|h`, `src/cdp.c|h`  DevTools client. Owner: core track.
 - `src/main.c`, `src/cmd_*.c`  CLI. Owner: core track.
+- `native/` slimium-native, the opt-in no-render engine (`start --engine native`): C11 core + vendored
+  QuickJS-ng (MIT, `native/vendor/quickjs/VENDOR.md`, one documented RAM patch) + `native/js/*.js` DOM
+  compiled into `build/slimium-native`. TLS/AES come from the system libssl/libcrypto via dlopen (runtime
+  only, see docs/NATIVE.md). Tests: `tests/native.sh`; benchmark: `bench/native/`.
 - `bench/` RAM benchmark (stock vs slimium). `tests/` functional tests (shell + C), `tests/cu/` cu-slim tests.
