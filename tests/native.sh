@@ -98,5 +98,34 @@ fi
 pss=$(S --json mem | sed -n 's/.*"pss_kb":\([0-9]*\).*/\1/p')
 if [ -n "$pss" ] && [ "$pss" -lt 40000 ]; then pass=$((pass + 1)); else echo "FAIL [engine-pss] ${pss:-?} KB"; fail=$((fail + 1)); fi
 has stop "stopped" S stop
+# MCP: browser_start {engine:"native"} then navigate/text/stop through the stdio server
+has mcp "MCP-NATIVE-OK" python3 - "$BIN" "$SES-mcp" "$BASE" "$((PORT + 1))" "$UDD-mcp" <<'PY'
+import json, subprocess, sys
+b, ses, base, port, udd = sys.argv[1:6]
+p = subprocess.Popen([b, "--session", ses, "--port", port, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+n = 0
+def call(m, params):
+    global n
+    n += 1
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": m, "params": params}) + "\n"); p.stdin.flush()
+    while True:
+        r = json.loads(p.stdout.readline())
+        if r.get("id") == n: return r
+def tool(name, **kw):
+    r = call("tools/call", {"name": name, "arguments": kw})["result"]
+    if r.get("isError"): raise SystemExit("tool %s failed: %s" % (name, r))
+    return r["content"][0]["text"]
+call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+try:
+    assert "native" in tool("browser_start", engine="native", userDataDir=udd)
+    tool("navigate", url=base + "/index.html")
+    assert "Native fixture" in tool("text")
+    print("MCP-NATIVE-OK")
+finally:
+    try: tool("browser_stop")
+    except BaseException: pass
+    p.stdin.close(); p.wait(10)
+PY
+rm -rf "$UDD-mcp"
 echo "native: $pass passed, $fail failed (engine pss ${pss:-?} KB)"
 [ "$fail" = 0 ]
