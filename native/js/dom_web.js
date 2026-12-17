@@ -250,9 +250,12 @@ G.scheduler = {postTask(fn, o) { return new Promise((res, rej) => setTimeout(() 
 /* ================= console ================= */
 const CONSOLE_BUF = [];
 let EXEC_ID = 1;
-function remoteArg(v) { try { return G.__ne_remote(v, false, true); } catch (e) { return {type: 'string', value: String(v)}; } }
+/* console arguments get object handles only while a client has Runtime enabled, and at most a
+ * bounded number of them (handles keep their objects alive) */
+function remoteArg(v, live) { try { return G.__ne_remote(v, false, true, live ? 'console' : null); } catch (e) { return {type: 'string', value: String(v)}; } }
 function consoleCall(type, args) {
-  const params = {type, args: args.map(remoteArg), executionContextId: EXEC_ID, timestamp: Date.now(), stackTrace: {callFrames: []}};
+  const live = NE.has('Runtime');
+  const params = {type, args: args.map(a => remoteArg(a, live)), executionContextId: EXEC_ID, timestamp: Date.now(), stackTrace: {callFrames: []}};
   const s = JSON.stringify(params);
   CONSOLE_BUF.push(s);
   if (CONSOLE_BUF.length > 300) CONSOLE_BUF.shift();

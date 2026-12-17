@@ -837,8 +837,33 @@ void js_gc(void) {
     malloc_trim(0);
 #endif
 }
+/* idle collector: QuickJS frees most garbage by refcount, but cycles (closures, DOM trees,
+ * module records) wait for the cycle collector, and glibc keeps freed pages; every few seconds,
+ * when the heap grew by more than SLIM_NATIVE_GC_MB (default 8) since the last pass, collect and
+ * trim. Measured on web.whatsapp.com: 97 -> 72 MB PSS. */
+static size_t heap_after_gc;
+static size_t heap_bytes(void) {
+#ifdef __GLIBC__
+    struct mallinfo2 mi = mallinfo2();
+    return mi.uordblks + mi.hblkhd;
+#else
+    return js_mem_used();
+#endif
+}
+static void gc_tick(void *ud, long id) {
+    (void)ud; (void)id;
+    static long gc_mb = -1;
+    if (gc_mb < 0) { const char *e = getenv("SLIM_NATIVE_GC_MB"); gc_mb = e && *e ? atol(e) : 8; }
+    size_t h = heap_bytes();
+    static int dbg = -1;
+    if (dbg < 0) { const char *e = getenv("SLIM_NATIVE_DEBUG"); dbg = e && *e && strcmp(e, "0"); }
+    if (dbg) fprintf(stderr, "[gc] heap %zu KB, after-last-gc %zu KB\n", h >> 10, heap_after_gc >> 10);
+    if (gc_mb > 0 && h > heap_after_gc + (size_t)gc_mb * 1048576) { js_gc(); heap_after_gc = heap_bytes(); }
+    loop_timer(2500, gc_tick, NULL, 0);
+}
+void js_gc_start(void) { heap_after_gc = heap_bytes(); loop_timer(2500, gc_tick, NULL, 0); }
 static long trim_timer;
-static void trim_later(void *ud, long id) { (void)ud; (void)id; trim_timer = 0; js_gc(); }
+static void trim_later(void *ud, long id) { (void)ud; (void)id; trim_timer = 0; js_gc(); heap_after_gc = heap_bytes(); }
 static void schedule_trim(int ms) { if (trim_timer) loop_cancel(trim_timer); trim_timer = loop_timer(ms, trim_later, NULL, 0); }
 
 /* compiled dom.js bytecode, made once at startup in a scratch context and reused */

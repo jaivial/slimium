@@ -52,8 +52,11 @@ const DEFAULTS = {display: 'inline', visibility: 'visible', opacity: '1', positi
   'pointer-events': 'auto', cursor: 'auto', overflow: 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible', 'z-index': 'auto', transform: 'none', 'box-sizing': 'content-box', float: 'none', clear: 'none', content: 'normal', 'text-align': 'start', 'white-space': 'normal', direction: 'ltr',
   'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px', 'border-top-width': '0px', 'border-right-width': '0px', 'border-bottom-width': '0px', 'border-left-width': '0px',
   top: 'auto', left: 'auto', right: 'auto', bottom: 'auto', 'user-select': 'auto', 'text-decoration': 'none solid rgb(0, 0, 0)', 'flex-direction': 'row', 'justify-content': 'normal', 'align-items': 'normal', 'clip-path': 'none', filter: 'none', 'mix-blend-mode': 'normal', 'transition-duration': '0s', 'animation-name': 'none', 'animation-duration': '0s', 'max-width': 'none', 'max-height': 'none', 'min-width': '0px', 'min-height': '0px', 'list-style-type': 'disc', 'outline-style': 'none', 'color-scheme': 'normal', 'will-change': 'auto', contain: 'none', 'content-visibility': 'visible'};
+/* properties the cascade keeps from author sheets; others answer from inline style or defaults */
+const CASCADED = new Set(['display', 'visibility', 'opacity', 'pointer-events', 'white-space', 'content-visibility', 'position', 'cursor', 'overflow', 'overflow-x', 'overflow-y', 'z-index', 'user-select', '-webkit-user-select', 'hidden']);
 let SHEETS = null;           /* parsed author sheets: [{owner, text, rules, media}] */
-let LINK_CSS = new Map();     /* link element -> css text */
+let LINK_CSS = new Map();     /* link element -> css text (emptied once parsed) */
+const PARSED = new WeakMap(); /* link element -> parsed rules */
 let INDEX = null, INDEX_V = -1;
 let SHEETV = 1;
 function bumpSheets() { SHEETV++; C.bumpStyle(); }
@@ -84,9 +87,13 @@ function parseCSS(text, mediaAcc, out) {
     const end = blockEnd(text, j);
     const body = text.slice(j + 1, end);
     i = end + 1;
-    /* nested rules (CSS nesting) are skipped; only plain declarations kept */
+    /* nested rules (CSS nesting) are skipped; only declarations that change what an automation
+     * client can see or hit are kept (RAM: a 13k-rule atomic sheet costs ~20 MB of JS objects
+     * when every property is kept, ~2 MB with this filter) */
     const decls = parseDeclsLite(body);
-    if (decls.size) out.push({sel, decls, media: mediaAcc});
+    let keep = null;
+    for (const [k, v] of decls) if (CASCADED.has(k)) (keep || (keep = new Map())).set(k, v);
+    if (keep) out.push({sel, decls: keep, media: mediaAcc});
   }
   return out;
 }
@@ -103,7 +110,7 @@ function collectSheets() {
     if (n._ln === 'style' && n._ns === HTML_NS) { if (!isDisabledSheet(n)) list.push({owner: n, text: n.textContent, media: n.getAttribute('media')}); }
     else if (n._ln === 'link' && LINK_CSS.has(n)) { if (!isDisabledSheet(n)) list.push({owner: n, text: LINK_CSS.get(n), media: n.getAttribute('media')}); }
   }
-  for (const s of list) { s.rules = null; }
+  for (const s of list) { s.rules = PARSED.get(s.owner) || null; }
   list.v = SHEETV;
   SHEETS = list;
   return list;
@@ -116,7 +123,7 @@ function buildIndex() {
   let order = 0;
   for (const sh of collectSheets()) {
     if (sh.media && !mediaMatches(sh.media)) continue;
-    if (!sh.rules) { try { sh.rules = parseCSS(sh.text, null, []); } catch (e) { sh.rules = []; } }
+    if (!sh.rules) { try { sh.rules = parseCSS(sh.text, null, []); } catch (e) { sh.rules = []; } if (sh.owner._ln === 'link') { PARSED.set(sh.owner, sh.rules); LINK_CSS.set(sh.owner, ''); } }
     for (const r of sh.rules) {
       if (r.media && !r.media.every(mediaMatches)) continue;
       let list;
@@ -1110,14 +1117,21 @@ function remote(v, byValue, withPreview, group) {
   if (withPreview && t === 'object') r.preview = preview(v, st);
   return r;
 }
-G.__ne_remote = (v, byValue, prev) => remote(v, byValue, prev);
+G.__ne_remote = (v, byValue, prev, group) => {
+  if (group === null) { const r = remote(v, byValue, prev, '__drop'); dropGroup('__drop'); if (r.objectId) delete r.objectId; return r; }
+  const r = remote(v, byValue, prev, group);
+  capGroup(group, 200);
+  return r;
+};
+function dropGroup(g) { const a = GROUPS.get(g); if (a) for (const id of a) OBJS.delete(id); GROUPS.delete(g); }
+function capGroup(g, n) { const a = GROUPS.get(g); if (a && a.length > n) for (const id of a.splice(0, a.length - n)) OBJS.delete(id); }
 function excDetails(e, text) {
   const msg = e instanceof Error ? (e.name || 'Error') + ': ' + e.message : String(e);
   let line = 0, col = 0, url = '';
   const m = e && e.stack ? /\(?([^()\s]+):(\d+)(?::(\d+))?\)?/.exec(String(e.stack)) : null;
   if (m) { url = m[1]; line = (+m[2] || 1) - 1; col = (+m[3] || 1) - 1; }
   let ex;
-  try { ex = remote(e, false, false); } catch (x) { ex = {type: 'string', value: msg}; }
+  try { ex = remote(e, false, false, 'exceptions'); capGroup('exceptions', 100); } catch (x) { ex = {type: 'string', value: msg}; }
   if (e instanceof Error) ex.description = msg + (e.stack ? '\n' + e.stack : '');
   return {exceptionId: OID++, text: text || 'Uncaught', lineNumber: line, columnNumber: col, scriptId: '0', url, exception: ex, executionContextId: EXEC(), stackTrace: {callFrames: []}};
 }

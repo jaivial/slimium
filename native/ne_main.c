@@ -103,6 +103,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     js_runtime_init();
+    js_gc_start();
     if (cdp_listen(port)) { fprintf(stderr, "slimium-native: cannot listen on 127.0.0.1:%d: %s\n", port, strerror(errno)); return 1; }
     fprintf(stderr, "\nDevTools listening on ws://127.0.0.1:%d/devtools/browser\n", ne_port);
     page_t *p = page_new("", "about:blank");

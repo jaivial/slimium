@@ -165,6 +165,7 @@ void js_runtime_init(void);
 void js_runtime_free(void);
 size_t js_mem_used(void);
 void js_gc(void);
+void js_gc_start(void);
 
 /* CDP output (ne_cdp.c) */
 void cdp_reply(cdp_conn *c, const char *sid, long id, const char *result_json);

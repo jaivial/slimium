@@ -7,7 +7,7 @@ Starts the engine itself (fresh, no profile), drives ONE CDP connection (browser
 Target.createTarget + flatten attach), samples PSS (/proc/PID/smaps_rollup, every process in
 the tree) every 100 ms, and prints one JSON line per run plus a median summary:
   idle      PSS after start, before any page (MB)
-  loaded    steady PSS 3 s after the page load (median of the last 1 s of samples)
+  loaded    steady PSS --settle s (default 3) after the page is ready (median of the last 1 s of samples)
   peak      max PSS during load + scripted interaction
   after     steady PSS 2 s after the interaction
 Stdlib only. Env: OBSCURA (binary), SLIM_NATIVE (binary).
@@ -237,7 +237,10 @@ def run(args, i):
         t0 = time.time()
         fn = (workload_whatsapp if args.site == "whatsapp" else workload_fixture)(ws, sid, args.url, log)
         log["load_s"] = round(time.time() - t0, 2)
-        time.sleep(3)
+        if args.site == "whatsapp":   # same wall-clock point for every engine: navigation + settle
+            time.sleep(max(1.0, t0 + args.settle - time.time()))
+        else:
+            time.sleep(args.settle)
         tl = time.time()
         log["loaded"] = round(statistics.median([s[1] for s in samples if s[0] > tl - 1.0]), 1)
         try:
@@ -272,6 +275,7 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--site", default="fixture", choices=["fixture", "whatsapp"])
     ap.add_argument("--url", default=None)
+    ap.add_argument("--settle", type=float, default=3.0, help="seconds after the page is ready before the steady sample")
     a = ap.parse_args()
     if not a.url:
         a.url = "https://web.whatsapp.com/login/" if a.site == "whatsapp" else "http://127.0.0.1:8680/index.html"
@@ -280,7 +284,11 @@ def main():
         lg = run(a, i)
         print(json.dumps(lg), flush=True)
         logs.append(lg)
-    summ = {"engine": a.engine, "site": a.site, "runs": a.runs}
+    summ = {"engine": a.engine, "site": a.site, "runs": a.runs, "settle_s": a.settle}
+    for k in ("ok_load", "phone_form", "submitted"):
+        v = [l.get(k) for l in logs]
+        if any(x is not None for x in v):
+            summ[k] = v
     for k in ("idle", "loaded", "peak", "after"):
         v = [l[k] for l in logs if k in l]
         if v:
