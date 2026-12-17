@@ -187,6 +187,11 @@ void ne_hexid(char out[33]);
 void sha1(const void *d, size_t n, unsigned char out[20]);
 char *ne_storage_load(const char *origin);            /* localStorage JSON (malloc) */
 void ne_storage_save(const char *origin, const char *json, size_t n);
+/* WebAssembly (ne_wasm.c over wasm.c); hooks in ne_page.c */
+void ne_wasm_install(JSContext *ctx);   /* lazy global accessor, per context */
+void ne_wasm_ctx_free(JSContext *ctx);  /* before JS_FreeContext */
+void **ne_js_slot(JSContext *ctx);      /* per-context pointer owned by ne_wasm.c (NULL if none) */
+int  ne_js_interrupted(void);           /* the current JS task ran past SLIM_NATIVE_JS_BUDGET_MS */
 extern const char ne_dom_js[];
 extern const unsigned int ne_dom_js_len;
 

@@ -19,8 +19,8 @@ OBJS := $(SRCS:src/%.c=$(BUILD)/%.o)
 LIBSRCS := src/qr.c src/crypto.c src/util.c src/json.c src/b64.c src/ws.c src/cookiedb.c
 HDRS := $(wildcard src/*.h)
 
-.PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan bench size native test-native
-MODULE_TESTS := tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
+.PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan asan-native bench size native test-native
+MODULE_TESTS := tests/native_wasm.sh tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
 # NATIVE=0 skips the optional no-render engine (build/slimium-native, see docs/NATIVE.md)
 NATIVE ?= 1
 ifeq ($(NATIVE),1)
@@ -45,12 +45,12 @@ NATIVE_SRCS := $(wildcard native/*.c)
 NATIVE_QJS := quickjs libregexp libunicode dtoa
 NATIVE_LIB := util json b64 crypto
 NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_intl.js native/js/dom_idb.js native/js/dom_page.js native/js/dom_tail.js
-NATIVE_OBJS := $(NATIVE_SRCS:native/%.c=$(BUILD)/native/%.o) $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o) $(NATIVE_LIB:%=$(BUILD)/native/lib/%.o) $(BUILD)/native/dom_js.o
+NATIVE_OBJS := $(NATIVE_SRCS:native/%.c=$(BUILD)/native/%.o) $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o) $(NATIVE_LIB:%=$(BUILD)/native/lib/%.o) $(BUILD)/native/dom_js.o $(BUILD)/native/wasm_js.o
 QJS_CFLAGS := -std=gnu11 -D_GNU_SOURCE -w -Os -pipe -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 native: $(NATIVE_BIN)
 $(BUILD)/native $(BUILD)/native/qjs $(BUILD)/native/lib:
 	mkdir -p $@
-$(BUILD)/native/%.o: native/%.c native/ne.h $(HDRS) | $(BUILD)/native
+$(BUILD)/native/%.o: native/%.c native/ne.h native/wasm.h $(HDRS) | $(BUILD)/native
 	$(CC) $(STD) $(WARN) $(CFLAGS) -Inative/vendor/quickjs -c -o $@ $<
 $(BUILD)/native/qjs/%.o: native/vendor/quickjs/%.c | $(BUILD)/native/qjs
 	$(CC) $(QJS_CFLAGS) -c -o $@ $<
@@ -61,10 +61,17 @@ $(BUILD)/native/dom_js.c: $(NATIVE_JS) | $(BUILD)/native
 	  echo 'const unsigned int ne_dom_js_len = sizeof(ne_dom_js) - 1;'; } > $@
 $(BUILD)/native/dom_js.o: $(BUILD)/native/dom_js.c
 	$(CC) $(CFLAGS) -c -o $@ $<
+# the WebAssembly JS API: a separate string, compiled only when a page first touches WebAssembly
+$(BUILD)/native/wasm_js.c: native/js/wasm_api.js | $(BUILD)/native
+	{ echo 'const char ne_wasm_js[] = {'; od -An -v -tx1 native/js/wasm_api.js | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0x00};'; \
+	  echo 'const unsigned int ne_wasm_js_len = sizeof(ne_wasm_js) - 1;'; } > $@
+$(BUILD)/native/wasm_js.o: $(BUILD)/native/wasm_js.c
+	$(CC) $(CFLAGS) -c -o $@ $<
 $(NATIVE_BIN): $(NATIVE_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -s -o $@ $(NATIVE_OBJS) -lm -ldl -lpthread
 test-native: all
 	bash tests/native.sh
+	bash tests/native_wasm.sh
 
 $(BUILD)/unit: tests/unit.c $(LIBSRCS) $(HDRS) | $(BUILD)
 	$(CC) $(STD) $(WARN) -O1 -g -Isrc -o $@ tests/unit.c $(LIBSRCS)
@@ -80,6 +87,18 @@ asan: $(SRCS) $(HDRS) tests/unit.c
 	$(CC) $(STD) $(WARN) $(SANFLAGS) -o $(BUILD)/asan/slimium $(SRCS)
 	ln -sf slimium $(BUILD)/asan/slimium-chrome
 	$(CC) $(STD) $(WARN) $(SANFLAGS) -Isrc -o $(BUILD)/asan/unit tests/unit.c $(LIBSRCS)
+
+# slimium-native with ASan+UBSan (our C sources and wasm.c with UBSan; QuickJS with ASan only, its
+# intentional UB-style tricks are not ours to fix). `make asan-native CC=clang` when gcc has no libasan.
+asan-native: $(NATIVE_SRCS) native/ne.h native/wasm.h $(BUILD)/native/dom_js.c $(BUILD)/native/wasm_js.c
+	mkdir -p $(BUILD)/asan
+	$(CC) $(STD) $(WARN) $(SANFLAGS) -Inative/vendor/quickjs -o $(BUILD)/asan/slimium-native \
+	  $(NATIVE_SRCS) $(NATIVE_LIB:%=src/%.c) $(BUILD)/native/dom_js.c $(BUILD)/native/wasm_js.c \
+	  $(foreach q,$(NATIVE_QJS),$(BUILD)/asan/qjs-$(q).o) -lm -ldl -lpthread
+asan-native: $(foreach q,$(NATIVE_QJS),$(BUILD)/asan/qjs-$(q).o)
+$(BUILD)/asan/qjs-%.o: native/vendor/quickjs/%.c
+	mkdir -p $(BUILD)/asan
+	$(CC) -std=gnu11 -D_GNU_SOURCE -w -O1 -g -fsanitize=address -fno-omit-frame-pointer -c -o $@ $<
 
 test: all unit
 	tests/run.sh

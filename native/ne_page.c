@@ -31,6 +31,7 @@ typedef struct jsc {
     int gen;
     JSValue builder[5];
     int dead;
+    void *wasm;             /* ne_wasm.c per-context state */
 } jsc;
 
 /* pending async CDP replies (JS answers later through __ne.reply) */
@@ -75,10 +76,12 @@ static char *jbytes(JSContext *ctx, JSValueConst v, size_t *len) {
 }
 
 static void js_enter(void) { js_deadline = ne_now_ms() + js_budget_ms; }
+int ne_js_interrupted(void) { return js_deadline && ne_now_ms() > js_deadline; }
 static int interrupt(JSContext *r, void *op) {
     (void)r; (void)op;
-    return js_deadline && ne_now_ms() > js_deadline;
+    return ne_js_interrupted();
 }
+void **ne_js_slot(JSContext *ctx) { jsc *j = J(ctx); return j ? &j->wasm : NULL; }
 
 /* call global function name(args) in ctx; reports exceptions; returns value (caller frees) */
 static JSValue call_global(JSContext *ctx, const char *name, int argc, JSValueConst *argv) {
@@ -892,6 +895,7 @@ static JSContext *new_context(page_t *p) {
     }
     if (JS_IsException(r)) { report_exc(ctx); fprintf(stderr, "slimium-native: dom.js failed\n"); }
     JS_FreeValue(ctx, r);
+    ne_wasm_install(ctx);
     js_deadline = 0;
     return ctx;
 }
@@ -914,6 +918,7 @@ static void destroy_context(page_t *p) {
     snprintf(b, sizeof b, "{\"executionContextId\":%d,\"executionContextUniqueId\":\"%s.%d\"}", p->exec_id, p->id, p->exec_id);
     cdp_event_page(p, "Runtime", "Runtime.executionContextDestroyed", b);
     cdp_event_page(p, "Runtime", "Runtime.executionContextsCleared", "{}");
+    ne_wasm_ctx_free(ctx);
     JS_FreeContext(ctx);
     p->js = NULL;
     /* the jsc stays allocated (tiny) so late callbacks see dead=1; freed at exit */
