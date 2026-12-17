@@ -453,7 +453,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (!prof) prof = getenv("SLIM_PROFILE");
     if (!prof || !*prof) prof = "balanced";
     int level = slim_profile_parse(prof);
-    if (level < 0) return usage_err(c, "bad --profile '%s' (off|balanced|max)", prof);
+    if (level < 0) return usage_err(c, "bad --profile '%s' (off|balanced|max|speed)", prof);
     int ww = 0, wh = 0;
     if (win && (sscanf(win, "%dx%d", &ww, &wh) != 2 || ww < 100 || wh < 100 || ww > 16384 || wh > 16384))
         return usage_err(c, "bad --window '%s' (WxH)", win);
@@ -740,6 +740,7 @@ int cmd_status(ctx_t *c, int argc, char **argv) {
         out_t(c, "keeper   %d\n", kp); out_i(c, "keeper", kp);
         if (kp) { out_t(c, "emu_gen  %d/%d\n", kg, c->st.gen); out_i(c, "keeper_gen", kg); }
         out_b(c, "attached", c->st.attached);
+        if (!c->st.attached) out_b(c, "headless", c->st.headless);
         if (c->st.attached) out_t(c, "attached yes\n");
         if (c->st.target) { out_t(c, "tab      %s\n", c->st.target); out_s(c, "tab", c->st.target); }
         if (c->st.user) {

@@ -12,7 +12,7 @@ static int cmd_batch(ctx_t *c, int argc, char **argv);
 int cmd_gov(ctx_t *c, int argc, char **argv); /* src/cmd_gov.c */
 
 static const cmd_def CMDS[] = {
-    {"start", cmd_start, CF_NOBATCH, "[--profile off|balanced|max] [--headful|--xvfb] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ENGINE_ARGS]  launch a browser session (+ memory governor)"},
+    {"start", cmd_start, CF_NOBATCH, "[--profile off|balanced|max|speed] [--headful|--xvfb] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ENGINE_ARGS]  launch a browser session (+ memory governor)"},
     {"stop", cmd_stop, CF_NOBATCH, "stop the session's browser (attached sessions are only forgotten)"},
     {"status", cmd_status, 0, "alive, pid, port, tabs, memory"},
     {"attach", cmd_attach, CF_NOBATCH, "--port N  adopt an existing CDP browser as a session"},
@@ -84,7 +84,7 @@ static int cmd_help(ctx_t *c, int argc, char **argv) {
     for (size_t i = 0; i < NCMDS; i++) out_t(c, "  %-14s %s\n", CMDS[i].name, CMDS[i].help);
     slim_help_modules(c);
     out_t(c, "\nwrapper: invoked as 'slimium-chrome' (or 'slimium chrome ...') it execs the engine\n"
-             "  (env SLIM_CHROMIUM, SLIM_PROFILE=off|balanced|max, SLIM_WRAPPER_LOG=FILE) in its own systemd\n"
+             "  (env SLIM_CHROMIUM, SLIM_PROFILE=off|balanced|max|speed, SLIM_WRAPPER_LOG=FILE) in its own systemd\n"
              "  scope (SLIM_SCOPE=0: no scope) with a detached memory governor (SLIM_GOV=0: none; SLIM_GOV_LOG=FILE,\n"
              "  SLIM_GOV_IDLE_MS, SLIM_GOV_IDLE_CPU, SLIM_GOV_RECLAIM_S, SLIM_GOV_GC, SLIM_GOV_HIBERNATE=K, SLIM_GOV_FADVISE).\n"
              "exit codes: 0 ok, 1 error, 2 usage");
