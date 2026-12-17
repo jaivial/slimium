@@ -102,7 +102,7 @@ has stop "stopped" S stop
 has mcp "MCP-NATIVE-OK" python3 - "$BIN" "$SES-mcp" "$BASE" "$((PORT + 1))" "$UDD-mcp" <<'PY'
 import json, subprocess, sys
 b, ses, base, port, udd = sys.argv[1:6]
-p = subprocess.Popen([b, "--session", ses, "--port", port, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+p = subprocess.Popen([b, "--session", ses, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n = 0
 def call(m, params):
     global n
@@ -117,7 +117,7 @@ def tool(name, **kw):
     return r["content"][0]["text"]
 call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
 try:
-    assert "native" in tool("browser_start", engine="native", userDataDir=udd)
+    assert "native" in tool("browser_start", engine="native", userDataDir=udd, port=int(port))
     tool("navigate", url=base + "/index.html")
     assert "Native fixture" in tool("text")
     print("MCP-NATIVE-OK")
@@ -127,5 +127,7 @@ finally:
     p.stdin.close(); p.wait(10)
 PY
 rm -rf "$UDD-mcp"
+sleep 0.3
+if (exec 3<>/dev/tcp/127.0.0.1/$((PORT + 1))) 2>/dev/null; then echo "FAIL [mcp-stop] engine still listening on $((PORT + 1))"; fail=$((fail + 1)); else pass=$((pass + 1)); fi
 echo "native: $pass passed, $fail failed (engine pss ${pss:-?} KB)"
 [ "$fail" = 0 ]
