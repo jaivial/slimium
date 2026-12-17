@@ -5,6 +5,7 @@
 typedef struct {
     char *name;
     int pid, port, attached, headless;
+    int blind, no_webgl;   /* blind: automation-only (no WebGL, no compositor frames, V8 lite) */
     char *ws, *target, *profile, *user, *udd, *engine, *log;
     /* emulation: owned by the session's keeper ('__hold', see docs/EMULATION.md), re-applied per
      * command only without one. gen is bumped by every emulation/dialog-policy change. */

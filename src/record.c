@@ -402,7 +402,10 @@ static int rec_stop_cmd(ctx_t *c, int argc, char **argv) {
 
 int record_command(ctx_t *c, int argc, char **argv) {
     if (argc < 1) return usage_err(c, "record start FILE | stop [--id ID] | status | list");
-    if (!strcmp(argv[0], "start")) return rec_start(c, argc - 1, argv + 1);
+    if (!strcmp(argv[0], "start")) {
+        if (ctx_blind(c)) return slim_seterr("session is in blind mode (no rendering): recording is unavailable; restart without --blind");
+        return rec_start(c, argc - 1, argv + 1);
+    }
     if (!strcmp(argv[0], "stop")) return rec_stop_cmd(c, argc - 1, argv + 1);
     if (!strcmp(argv[0], "status") || !strcmp(argv[0], "list")) {
         int status = !strcmp(argv[0], "status");

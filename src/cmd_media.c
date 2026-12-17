@@ -44,6 +44,7 @@ static int cmd_responsive(ctx_t *c, int argc, char **argv) {
     const char *sizes = opt_val(c, &argc, argv, "--sizes");
     if (opt_done(c, &argc, argv)) return -1;
     if (argc != 1 || !sizes || !*sizes) return usage_err(c, "responsive OUTDIR --sizes 375x812,768x1024,1440x900");
+    if (ctx_blind(c)) return slim_seterr("session is in blind mode (no rendering): responsive captures are unavailable; restart without --blind");
     char *copy = xstrdup(sizes), *save = NULL;
     int widths[32], heights[32], count = 0;
     for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {

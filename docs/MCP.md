@@ -80,7 +80,7 @@ Tool responses have one compact text content block. Its text is a JSON envelope 
 | tool | required input | optional input / behavior |
 |---|---|---|
 | `browser_status` | — | session, browser, profile, tabs, process-tree memory |
-| `browser_start` | — | `port`, memory `profile`, `userDataDir`, `headful`, `window`, `noGovernor`, `engine` (`"native"`: no-render slimium-native, see docs/NATIVE.md) |
+| `browser_start` | — | `port`, memory `profile`, `userDataDir`, `headful`, `window`, `noGovernor`, `noWebgl`, `blind` (automation-only Chromium: no WebGL, no frames, V8 lite; screenshots refused; see [BLIND.md](BLIND.md)), `engine` (`"native"`: no-render slimium-native, see docs/NATIVE.md) |
 | `browser_stop` | — | stop only the selected session's own browser; attached sessions are detached |
 | `tabs` | — | list page targets and current tab |
 | `open` | — | `url`, `context`, `wait`, `background`; makes the new tab current |

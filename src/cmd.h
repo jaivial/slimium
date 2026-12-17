@@ -64,6 +64,7 @@ void ctx_reset_page(ctx_t *c);
 void ctx_disconnect(ctx_t *c);
 int ctx_set_target(ctx_t *c, const char *tid); /* remember as current tab */
 int ctx_call(ctx_t *c, int page, const char *method, const char *params, char **resp, jv *res);
+int ctx_blind(ctx_t *c);       /* 1 if the session is in blind mode (no rendering) */
 int ctx_enable(ctx_t *c, const char *domain); /* Page/Network/Runtime once per session */
 /* Runtime.evaluate (returnByValue, awaitPromise). *robj = remote object. */
 int ctx_eval(ctx_t *c, const char *expr, char **resp, jv *robj);

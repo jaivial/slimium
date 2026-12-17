@@ -628,8 +628,21 @@ int ctx_page(ctx_t *c) {
     return 0;
 }
 
+int ctx_blind(ctx_t *c) {
+    if (c->port) return 0;
+    if (!c->have_st && ctx_state(c)) return 0;
+    return c->have_st && c->st.blind;
+}
+
+static int render_blocked(const char *method) {
+    return !strcmp(method, "Page.captureScreenshot") || !strcmp(method, "Page.printToPDF") ||
+           !strcmp(method, "Page.startScreencast") || !strcmp(method, "Page.captureSnapshot");
+}
+
 int ctx_call(ctx_t *c, int page, const char *method, const char *params, char **resp, jv *res) {
     if (page ? ctx_page(c) : ctx_browser(c)) return -1;
+    if (render_blocked(method) && c->have_st && c->st.blind)
+        return slim_seterr("session is in blind mode (no rendering): %s is unavailable; restart without --blind", method);
     return cdp_call(&c->cdp, page ? c->sid : NULL, method, params, c->timeout, resp, res);
 }
 

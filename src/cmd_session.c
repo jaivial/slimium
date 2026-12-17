@@ -473,6 +473,8 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     const char *user = opt_val(c, &argc, argv, "--user");
     int headful = opt_flag(&argc, argv, "--headful");
     int xvfb = opt_flag(&argc, argv, "--xvfb");
+    int blind = opt_flag(&argc, argv, "--blind");
+    int no_webgl = opt_flag(&argc, argv, "--no-webgl");
     if (!xvfb) { const char *xe = getenv("SLIM_XVFB"); xvfb = xe && *xe && strcmp(xe, "0"); }
     if (xvfb) headful = 1;
     const char *udd = opt_val(c, &argc, argv, "--user-data-dir");
@@ -483,6 +485,11 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     const char *genv = getenv("SLIM_GOV");
     gov_on = !gov_off && (gov_on || !(genv && !strcmp(genv, "0")));
     if (opt_done(c, &argc, argv)) return -1;
+    const char *benv = getenv("SLIM_BLIND");
+    if (!blind && benv && *benv && strcmp(benv, "0")) blind = 1;
+    const char *nenv = getenv("SLIM_NO_WEBGL");
+    if (!no_webgl && nenv && *nenv && strcmp(nenv, "0")) no_webgl = 1;
+    if (blind && (headful || xvfb)) return usage_err(c, "--blind requires a headless session");
     if (!prof) prof = getenv("SLIM_PROFILE");
     if (!prof || !*prof) prof = "balanced";
     int level = slim_profile_parse(prof);
@@ -490,6 +497,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     int native = is_native_engine(eng);
     if (native && headful) return usage_err(c, "--engine native is a no-render engine: --headful/--xvfb are not available");
     if (native) gov_on = 0;   /* the governor manages Chromium's cgroups and engine copies */
+    if (native) blind = no_webgl = 0; /* already no-render, no WebGL: the Chromium-only switches do not apply */
     int ww = 0, wh = 0;
     if (win && (sscanf(win, "%dx%d", &ww, &wh) != 2 || ww < 100 || wh < 100 || ww > 16384 || wh > 16384))
         return usage_err(c, "bad --window '%s' (WxH)", win);
@@ -534,9 +542,16 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
 
     char *engine = NULL;
     if (native) engine = find_native(eng);
-    else if (want_headless_shell(!headful, user != NULL, eng)) engine = slim_find_headless_engine();
+    else if (want_headless_shell(!headful, user != NULL && !blind, eng)) engine = slim_find_headless_engine();
     if (!engine && !native) engine = slim_find_engine(eng, 1);
     if (!engine) return -1;
+    if (blind) {
+        const char *exe = path_base(engine);
+        if (!strstr(exe, "headless-shell") && !strstr(exe, "headless_shell")) {
+            free(engine);
+            return slim_seterr("--blind needs the headless shell engine (drop --headful/--xvfb or an explicit full --engine)");
+        }
+    }
     if (gov_on) { char *pe = slim_engine_private(engine); if (pe) { free(engine); engine = pe; slim_engine_libs(engine); } }
 
     sbuf ud = {0};
@@ -588,7 +603,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     snprintf(a_port, sizeof a_port, "--remote-debugging-port=%d", port);
     snprintf(a_udd, sizeof a_udd, "--user-data-dir=%s", rud);
     snprintf(a_win, sizeof a_win, "--window-size=%d,%d", ww, wh);
-    char **args = xmalloc(sizeof *args * (size_t)(argc + 12));
+    char **args = xmalloc(sizeof *args * (size_t)(argc + 20));
     int n = 0;
     args[n++] = a_port; args[n++] = a_udd;
     /* chrome-headless-shell is always headless and has no --headless=new mode */
@@ -596,6 +611,14 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (win) args[n++] = a_win;
     args[n++] = "--no-first-run";
     args[n++] = "--no-default-browser-check";
+    /* Automation-only modes: without WebGL (keeps software 2D screenshots), and blind
+     * (no WebGL, no compositor frames at all, V8 lite mode; screenshots are refused). */
+    if (no_webgl || blind) args[n++] = "--disable-3d-apis";
+    if (blind) {
+        args[n++] = "--enable-begin-frame-control";
+        args[n++] = "--run-all-compositor-stages-before-draw";
+        args[n++] = "--js-flags=--lite-mode";
+    }
     if (have_ua) args[n++] = ua_arg;
     if (have_lang) args[n++] = lang_arg;
     if (user) args[n++] = a_store;
@@ -669,6 +692,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     slim_state s; memset(&s, 0, sizeof s);
     s.name = xstrdup(c->session);
     s.pid = (int)pid; s.port = port; s.headless = !headful;
+    s.blind = blind; s.no_webgl = no_webgl;
     s.ws = wsurl;
     s.profile = xstrdup(native ? "native" : prof);
     if (user) s.user = xstrdup(user);
@@ -690,6 +714,8 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     if (user) { out_s(c, "user", user); out_s(c, "password_store", store); }
     out_s(c, "user_data_dir", rud);
     out_b(c, "headless", !headful); out_s(c, "engine", engine); out_s(c, "log", logp);
+    if (blind) { out_b(c, "blind", 1); out_t(c, " (blind: no WebGL/rendering, V8 lite)"); }
+    if (no_webgl && !blind) out_b(c, "no_webgl", 1);
     if (disp[0]) { out_s(c, "display", disp); out_t(c, " on Xvfb %s", disp); }
     state_free(&s);
     return 0;
@@ -788,6 +814,8 @@ int cmd_status(ctx_t *c, int argc, char **argv) {
         out_b(c, "attached", c->st.attached);
         if (c->st.attached) out_t(c, "attached yes\n");
         if (c->st.target) { out_t(c, "tab      %s\n", c->st.target); out_s(c, "tab", c->st.target); }
+        if (c->st.blind) { out_t(c, "blind    yes (no WebGL/rendering, V8 lite)\n"); out_b(c, "blind", 1); }
+        if (c->st.no_webgl) { out_t(c, "webgl    off\n"); out_b(c, "no_webgl", 1); }
         if (c->st.user) {
             out_t(c, "user     %s\n", c->st.user); out_s(c, "user", c->st.user);
             if (c->st.udd) { out_t(c, "data     %s\n", c->st.udd); out_s(c, "user_data_dir", c->st.udd); }
