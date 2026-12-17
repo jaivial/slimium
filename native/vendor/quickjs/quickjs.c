@@ -38148,6 +38148,21 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 done:
+    if (fd->lazy_iife) {
+        /* slimium-native: '(function' or '!function' is eager only if it is called right
+           here: '(function(){})()', '(function(){}).call(', '!function(){}()';
+           'f((function(){}))' (e.g. a module factory argument) stays lazy */
+        bool called = s->token.val == '(';
+        if (s->token.val == ')') {
+            const uint8_t *q = s->buf_ptr;
+            while (q < s->buf_end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r'))
+                q++;
+            called = (q < s->buf_end && *q == '(') ||
+                (s->buf_end - q >= 6 && !memcmp(q, ".call(", 6)) ||
+                (s->buf_end - q >= 7 && !memcmp(q, ".apply(", 7));
+        }
+        fd->lazy_iife = called;
+    }
     s->cur_func = fd->parent;
 
     /* Reparse identifiers after the function is terminated so that
