@@ -66,7 +66,7 @@ max adds:
 
 | candidate | result |
 |---|---|
-| `--disable-gpu`, `--in-process-gpu`, `--disable-software-rasterizer`, `--disable-gpu-compositing`, `--use-gl=disabled`, `--use-angle=disabled`, Vulkan/SkiaGraphite off | the GPU process stays (only `--in-process-gpu` removes it); `--in-process-gpu --disable-gpu` was **+25 MB** PSS vs keeping the GPU process; iso: `--disable-gpu` ±0, `--in-process-gpu` +20..+80. `--disable-gpu` also loses WebGL (fidelity). cu's own `--disable-gpu` is left alone: removing it changed nothing (654 vs 653 MB) |
+| `--disable-gpu`, `--in-process-gpu`, `--disable-software-rasterizer`, `--disable-gpu-compositing`, `--use-gl=disabled`, `--use-angle=disabled`, Vulkan/SkiaGraphite off | the GPU process stays (only `--in-process-gpu` removes it); `--in-process-gpu --disable-gpu` was **+25 MB** PSS vs keeping the GPU process; iso: `--disable-gpu` ±0, `--in-process-gpu` +20..+80. `--disable-gpu` also loses WebGL (fidelity). cu's own `--disable-gpu` is left alone: removing it changed nothing (654 vs 653 MB). `--disable-3d-apis` alone keeps software 2D compositing and saves ~7 MB iso (exposed as `--no-webgl`, docs/BLIND.md) |
 | `--enable-low-end-device-mode` | -21 MB on the cu set (research; mostly because it turns on V8 lite mode) but it **freezes background tabs**: with workload A + 50 tabs open, `Runtime.evaluate` on the 8 oldest tabs hangs (20 s timeout). cu evaluates in background tabs — **rejected**; the smoke check now tests this permanently |
 | `--single-process` | -150 MB PSS but breaks `Target.createBrowserContext` (the browser dies; cu track: 53/71) — **forbidden** |
 | `--no-zygote` (+`--no-sandbox`) | **+200 MB** PSS (962 vs 750): every renderer is exec'd fresh and loses the zygote's copy-on-write base |

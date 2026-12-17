@@ -494,6 +494,7 @@ int cmd_shot(ctx_t *c, int argc, char **argv) {
     const char *scs = opt_val(c, &argc, argv, "--scale");
     if (opt_done(c, &argc, argv)) return -1;
     if (argc != 1) return usage_err(c, "shot FILE [--full] [--selector S|--ref R] [--padding N] [--width W] [--height H] [--scale S] [--marks] [--annotate all|refs] [--format png|jpeg|webp] [--quality N]");
+    if (ctx_blind(c)) return slim_seterr("session is in blind mode (no rendering): screenshots are unavailable; restart without --blind");
     if (ref && !sel) sel = ref;
     const char *file = argv[0];
     if (force_png && !fmt) fmt = "png";
@@ -615,6 +616,7 @@ int cmd_pdf(ctx_t *c, int argc, char **argv) {
     int bgf = opt_flag(&argc, argv, "--background");
     if (opt_done(c, &argc, argv)) return -1;
     if (argc != 1) return usage_err(c, "pdf FILE [--landscape] [--background]");
+    if (ctx_blind(c)) return slim_seterr("session is in blind mode (no rendering): PDF output is unavailable; restart without --blind");
     char p[96];
     snprintf(p, sizeof p, "{\"landscape\":%s,\"printBackground\":%s}", land ? "true" : "false", bgf ? "true" : "false");
     char *resp; jv res;

@@ -62,6 +62,8 @@ int state_load(const char *session, slim_state *s) {
     s->port = (int)json_get_num(d, "port", 0);
     s->attached = (int)json_get_num(d, "attached", 0);
     s->headless = (int)json_get_num(d, "headless", 1);
+    s->blind = (int)json_get_num(d, "blind", 0);
+    s->no_webgl = (int)json_get_num(d, "no_webgl", 0);
     s->ws = json_get_str(d, "ws");
     s->target = json_get_str(d, "target");
     s->profile = json_get_str(d, "profile");
@@ -97,6 +99,8 @@ int state_save(const slim_state *s) {
     if (state_path(s->name, ".json", p, sizeof p)) return -1;
     sbuf b = {0};
     sb_printf(&b, "{\"pid\":%d,\"port\":%d,\"attached\":%d,\"headless\":%d", s->pid, s->port, s->attached, s->headless);
+    if (s->blind) sb_puts(&b, ",\"blind\":1");
+    if (s->no_webgl) sb_puts(&b, ",\"no_webgl\":1");
     kv_s(&b, "ws", s->ws); kv_s(&b, "target", s->target); kv_s(&b, "profile", s->profile);
     kv_s(&b, "user", s->user); kv_s(&b, "udd", s->udd); kv_s(&b, "engine", s->engine); kv_s(&b, "log", s->log);
     if (s->vp_w > 0) sb_printf(&b, ",\"vp_w\":%d,\"vp_h\":%d,\"vp_scale\":%g,\"vp_mobile\":%d", s->vp_w, s->vp_h, s->vp_scale, s->vp_mobile);

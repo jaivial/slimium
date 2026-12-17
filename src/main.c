@@ -12,7 +12,7 @@ static int cmd_batch(ctx_t *c, int argc, char **argv);
 int cmd_gov(ctx_t *c, int argc, char **argv); /* src/cmd_gov.c */
 
 static const cmd_def CMDS[] = {
-    {"start", cmd_start, CF_NOBATCH, "[--profile off|balanced|max] [--headful|--xvfb] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ENGINE_ARGS]  launch a browser session (+ memory governor)"},
+    {"start", cmd_start, CF_NOBATCH, "[--profile off|balanced|max] [--no-webgl] [--blind] [--headful|--xvfb] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ENGINE_ARGS]  launch a browser session (+ memory governor); --no-webgl disables 3D APIs, --blind adds no compositor frames + V8 lite for automation-only sessions"},
     {"stop", cmd_stop, CF_NOBATCH, "stop the session's browser (attached sessions are only forgotten)"},
     {"status", cmd_status, 0, "alive, pid, port, tabs, memory"},
     {"attach", cmd_attach, CF_NOBATCH, "--port N  adopt an existing CDP browser as a session"},

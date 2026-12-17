@@ -21,6 +21,11 @@ process model, with every operation available from the command line, built to be
   restarts; `profile save/restore` also restores tabs and scroll ([docs/PROFILES.md](docs/PROFILES.md)).
 - **MCP without process churn.** `slimium mcp` offers 24 closed-schema tools over one persistent CDP connection,
   plus generic CLI/batch/CDP forwarding ([docs/MCP.md](docs/MCP.md)).
+- **Automation-only modes.** `slimium start --no-webgl` disables WebGL/3D APIs
+  (2D screenshots still work); `slimium start --blind` (MCP `browser_start {blind:true}`)
+  adds no compositor frames and V8 lite mode for text/DOM automation — 15-18 % less
+  memory while browsing (7-10 % after a governor pass), with no screenshots or rAF
+  ([docs/BLIND.md](docs/BLIND.md)).
 - **Screenshots, video and responsive testing.** Capture PNG/JPEG/WebP, record MP4/WebM/AVI, resize the live page
   without reloading and capture several breakpoints ([docs/MEDIA.md](docs/MEDIA.md)).
 - **Built for cu.** `CU_BROWSER=slimium-chrome` is a drop-in browser for cu: cu's 71-check suite passes
@@ -120,7 +125,7 @@ Exit codes: 0 ok, 1 error (one line on stderr), 2 usage error. `SLIM_DEBUG=1` tr
 
 | command | |
 |---|---|
-| `start [--profile off\|balanced\|max] [--headful] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; with the memory governor, own systemd scope and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
+| `start [--profile off\|balanced\|max] [--no-webgl] [--blind] [--headful] [--user-data-dir D] [--engine PATH] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; with the memory governor, own systemd scope and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
 | `stop` | Browser.close, then SIGTERM/SIGKILL of the browser's own process group; attached sessions are only forgotten |
 | `status` | alive, pid, port, browser, profile, tabs, procs/pss/rss/uss of the process tree |
 | `attach --port N` | adopt an existing browser (e.g. one cu started) as a session; never killed by `stop` |
@@ -180,6 +185,7 @@ the low-memory profile merged into the given argv — a drop-in browser for cu: 
 |---|---|
 | `SLIM_CHROMIUM` | engine path (default: first of chromium-browser, chromium, google-chrome-stable, google-chrome in PATH) |
 | `SLIM_PROFILE` | memory profile: `off\|balanced\|max` (default balanced) |
+| `SLIM_NO_WEBGL` / `SLIM_BLIND` | non-zero starts sessions with `--no-webgl` / `--blind` |
 | `SLIM_USER_PROFILE` | named persistent website-login profile; overrides the caller's data dir |
 | `SLIM_WRAPPER_LOG=FILE` | append the final argv (shell-quoted) |
 | `SLIM_ENGINE_DIRECT=0` | do not bypass distro launcher scripts (Fedora's chromium-browser.sh adds flags and two `cat` processes; by default the sibling ELF is exec'd) |

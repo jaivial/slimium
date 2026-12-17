@@ -45,6 +45,7 @@ static const prop_def P_START[] = {
     P("userDataDir",S_STR,0), P("headful",S_BOOL,0),
     P("window","{\"type\":\"string\",\"pattern\":\"^[0-9]+x[0-9]+$\"}",0),
     P("noGovernor",S_BOOL,0), P("engine",S_STR,0), P("xvfb",S_BOOL,0),
+    P("noWebgl",S_BOOL,0), P("blind",S_BOOL,0),
 };
 static const prop_def P_TABS[] = {
     P("gc",S_BOOL,0), P("stats",S_BOOL,0), P("suspend",S_BOOL,0),
@@ -198,7 +199,7 @@ static const prop_def P_OTPCAP[] = { P("name",S_STR,1), P("issuer",S_STR,0), P("
 static const tool_def TOOLS[] = {
     {"browser_status","Browser/session liveness, profile, tabs, and memory.","status",NULL,0,T_STATUS},
     {"status","Alias for browser_status: engine, liveness, tabs, and memory.","status",NULL,0,T_STATUS},
-    {"browser_start","Start the selected session's Chromium browser.","start",P_START,NP(P_START),T_START},
+    {"browser_start","Start the selected session's Chromium browser. noWebgl=true disables WebGL/3D APIs (software 2D screenshots still work). blind=true is an automation-only mode for DOM/JS tasks: no WebGL, no compositor frames (requestAnimationFrame and visual output are off) and V8 lite mode; text, snapshot, clicks, forms and eval work, screenshots/PDF/recording are refused. Use it for logged-in text automation, not for visual QA.","start",P_START,NP(P_START),T_START},
     {"browser_stop","Stop the selected session's own browser (or detach an attached session).","stop",NULL,0,T_STOP},
     {"tabs","List page tabs (incl. hibernated/suspended); gc:true collects/hibernates idle tabs; stats:true shows counts & RAM.","tabs",P_TABS,NP(P_TABS),T_TABS},
     {"open","Open a tab and make it current.","open",P_OPEN,NP(P_OPEN),T_OPEN},
@@ -413,7 +414,8 @@ static int build_args(server_t *s, const tool_def *t, jv args, argv_t *av, const
         if (put_num(av, args, "port", "--port") || put_str(av, args, "userDataDir", "--user-data-dir") ||
             put_flag(av, args, "headful", "--headful") || put_str(av, args, "window", "--window") ||
             put_flag(av, args, "noGovernor", "--no-gov") || put_str(av, args, "engine", "--engine") ||
-            put_flag(av, args, "xvfb", "--xvfb")) return -1;
+            put_flag(av, args, "xvfb", "--xvfb") || put_flag(av, args, "noWebgl", "--no-webgl") ||
+            put_flag(av, args, "blind", "--blind")) return -1;
         break;
     case T_TABS:
         if (put_flag(av, args, "gc", "--gc") || put_flag(av, args, "stats", "--stats") ||
