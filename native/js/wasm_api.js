@@ -167,6 +167,11 @@ class Global {
   type() { const [t, mut] = NW.globInfo(own(this, Global, 'WebAssembly.Global.type()')); return {value: VNAME[t], mutable: mut}; }
 }
 tag(Module, 'WebAssembly.Module'); tag(Instance, 'WebAssembly.Instance'); tag(Memory, 'WebAssembly.Memory');
+/* postMessage of a Module (page <-> worker): the compiled module is shared, not copied; the
+ * receiving realm wraps the same native handle (dom_web.js clone) */
+Object.defineProperty(Module.prototype, Symbol.for('slimium.native.kind'), {value: 'WasmModule', configurable: true});
+Object.defineProperty(Module.prototype, Symbol.for('slimium.native.wasmHandle'), {value() { return H.get(this); }, configurable: true});
+Object.defineProperty(G, '__ne_wasmModule', {value: h => fromHandle(Module, h), configurable: true});
 tag(Table, 'WebAssembly.Table'); tag(Global, 'WebAssembly.Global');
 
 function responseBytes(src, who) {

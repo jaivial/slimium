@@ -758,7 +758,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   send(body) {
     if (this.readyState !== 1 || this._send) throw DOMEx("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
     this._send = true;
-    let b = this._m === 'GET' || this._m === 'HEAD' ? null : body instanceof Document ? body.documentElement.outerHTML : bodyInit(body, this._h);
+    let b = this._m === 'GET' || this._m === 'HEAD' ? null : G.Document && body instanceof G.Document ? body.documentElement.outerHTML : bodyInit(body, this._h);
     if (b instanceof ReadableStream) b = null;
     const finish = (status, st, url, headers, buf, err) => {
       if (this.readyState === 0 || this._aborted) return;
@@ -1008,42 +1008,184 @@ G.ResizeObserver = ResizeObserver; G.IntersectionObserver = IntersectionObserver
 G.ReportingObserver = class { constructor() {} observe() {} disconnect() {} takeRecords() { return []; } };
 
 /* ================= messaging ================= */
+/* Structured clone that works across realms: a worker is a second JS context on the same runtime,
+ * so values posted between them (and IndexedDB values shared with the page) are objects of another
+ * realm. No instanceof: built-ins are recognised by their brand (Object.prototype.toString) and
+ * engine classes by a registered symbol, and every copy is made with this realm's constructors. */
+const KIND = Symbol.for('slimium.native.kind');
+const OTAG = Object.prototype.toString;
+const ERRS = {Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError: G.AggregateError || Error};
+Blob.prototype[KIND] = 'Blob'; File.prototype[KIND] = 'File'; CryptoKey.prototype[KIND] = 'CryptoKey'; C.Node.prototype[KIND] = 'Node'; G.DOMException.prototype[KIND] = 'DOMException';
+const cloneErr = what => DOMEx("Failed to execute 'postMessage': " + what + ' could not be cloned.', 'DataCloneError');
+function copyBuf(ab, off, len) {
+  const src = off === undefined ? new Uint8Array(ab) : new Uint8Array(ab, off, len);
+  const r = new ArrayBuffer(src.length);
+  new Uint8Array(r).set(src);
+  return r;
+}
 function clone(v, seen) {
-  if (typeof v !== 'object' || v === null) { if (typeof v === 'function' || typeof v === 'symbol') throw DOMEx('could not be cloned.', 'DataCloneError'); return v; }
+  if (typeof v !== 'object' || v === null) { if (typeof v === 'function' || typeof v === 'symbol') throw cloneErr(typeof v === 'function' ? 'function' : 'Symbol'); return v; }
   seen = seen || new Map();
   if (seen.has(v)) return seen.get(v);
   let o;
-  if (v instanceof Date) o = new Date(v.getTime());
-  else if (v instanceof RegExp) o = new RegExp(v.source, v.flags);
-  else if (v instanceof ArrayBuffer) o = v.slice(0);
-  else if (ArrayBuffer.isView(v)) o = new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
-  else if (v instanceof Map) { o = new Map(); seen.set(v, o); for (const [k, x] of v) o.set(clone(k, seen), clone(x, seen)); return o; }
-  else if (v instanceof Set) { o = new Set(); seen.set(v, o); for (const x of v) o.add(clone(x, seen)); return o; }
-  else if (v instanceof Blob) return v;
-  else if (v instanceof CryptoKey) { o = new CryptoKey(v.type, clone(v.algorithm, seen), v.usages.slice(), v._raw, v.extractable); seen.set(v, o); return o; }
-  else if (v instanceof Error) { o = new v.constructor(v.message); o.name = v.name; }
-  else if (v instanceof C.Node) throw DOMEx("Failed to execute 'structuredClone' on 'Window': " + v.constructor.name + ' object could not be cloned.', 'DataCloneError');
-  else if (Array.isArray(v)) { o = []; seen.set(v, o); for (let i = 0; i < v.length; i++) o[i] = clone(v[i], seen); return o; }
-  else { o = {}; seen.set(v, o); for (const k of Object.keys(v)) o[k] = clone(v[k], seen); return o; }
+  const k = v[KIND];
+  if (k) {
+    if (k === 'Blob' || k === 'File') { const b = new Uint8Array(v._b.length); b.set(v._b); o = k === 'File' ? new File([], v.name, {type: v.type, lastModified: v.lastModified}) : new Blob([], {type: v.type}); o._b = b; }
+    else if (k === 'CryptoKey') { o = new CryptoKey(v.type, null, [...v.usages], copyBuf(v._raw), v.extractable); seen.set(v, o); o.algorithm = clone(v.algorithm, seen); return o; }
+    else if (k === 'MessagePort') o = adoptPort(v);
+    else if (k === 'DOMException') o = DOMEx(String(v.message), String(v.name));
+    else if (k === 'WasmModule') { const h = v[Symbol.for('slimium.native.wasmHandle')](); if (h === undefined || !G.WebAssembly) throw cloneErr('WebAssembly.Module'); o = G.__ne_wasmModule(h); }
+    else throw cloneErr(k + ' object');
+    seen.set(v, o);
+    return o;
+  }
+  if (Array.isArray(v)) { o = []; seen.set(v, o); for (let i = 0; i < v.length; i++) o[i] = clone(v[i], seen); return o; }
+  const tag = OTAG.call(v).slice(8, -1);
+  if (ArrayBuffer.isView(v)) {
+    const buf = copyBuf(v.buffer, v.byteOffset, v.byteLength);
+    const T = tag === 'DataView' ? DataView : G[tag];
+    if (typeof T !== 'function') throw cloneErr(tag);
+    o = T === DataView ? new DataView(buf) : new T(buf);
+  } else switch (tag) {
+    case 'Date': o = new Date(Date.prototype.getTime.call(v)); break;
+    case 'RegExp': o = new RegExp(v.source, v.flags); break;
+    case 'ArrayBuffer': o = copyBuf(v); break;
+    case 'Boolean': o = Object(Boolean.prototype.valueOf.call(v)); break;
+    case 'Number': o = Object(Number.prototype.valueOf.call(v)); break;
+    case 'String': o = Object(String.prototype.valueOf.call(v)); break;
+    case 'BigInt': o = Object(BigInt.prototype.valueOf.call(v)); break;
+    case 'Map': o = new Map(); seen.set(v, o); Map.prototype.forEach.call(v, (x, key) => o.set(clone(key, seen), clone(x, seen))); return o;
+    case 'Set': o = new Set(); seen.set(v, o); Set.prototype.forEach.call(v, x => o.add(clone(x, seen))); return o;
+    case 'Error': { const n = String(v.name); o = new (ERRS[n] || Error)(String(v.message)); if (!ERRS[n]) o.name = n; if (v.stack !== undefined) Object.defineProperty(o, 'stack', {value: String(v.stack), writable: true, configurable: true}); break; }
+    case 'WeakMap': case 'WeakSet': case 'WeakRef': case 'Promise': case 'Generator': case 'AsyncGenerator': throw cloneErr(tag + ' object');
+    default: o = {}; seen.set(v, o); for (const key of Object.keys(v)) o[key] = clone(v[key], seen); return o;
+  }
   seen.set(v, o);
   return o;
 }
-G.structuredClone = (v, o) => clone(v);
+G.structuredClone = (v, o) => { const seen = new Map(); for (const p of transferList(o)) seen.set(p, adoptPort(p)); return clone(v, seen); };
+function transferList(t) { const l = Array.isArray(t) ? t : t && Array.isArray(t.transfer) ? t.transfer : []; return l.filter(x => x && x[KIND] === 'MessagePort'); }
+/* MessagePort: _recv runs in the receiving port's realm (its prototype's method), so a channel
+ * whose ends live in different contexts clones into the right realm without host help. */
+const LOCAL_PORTS = new Set();   /* ports made in this context, disentangled when a worker dies */
 class MessagePort extends EventTarget {
-  constructor() { super(); hide(this, '_other', null); hide(this, '_q', []); hide(this, '_started', false); }
-  postMessage(d) { const o = this._other; if (!o) return; const data = clone(d); setTimeout(() => { if (o._started || o._on && o._on.message) fire(o, 'message', {data}, G.MessageEvent); else o._q.push(data); }, 0); }
-  start() { this._started = true; const q = this._q; this._q = []; for (const d of q) fire(this, 'message', {data: d}, G.MessageEvent); }
-  close() { this._other = null; }
+  constructor() { super(); hide(this, '_other', null); hide(this, '_q', []); hide(this, '_started', false); hide(this, '_dead', false); LOCAL_PORTS.add(this); }
+  postMessage(d, t) {
+    const o = this._other;
+    const ports = transferList(t);
+    if (ports.includes(this)) throw DOMEx("Failed to execute 'postMessage' on 'MessagePort': Port at index 0 contains the source port.", 'DataCloneError');
+    if (!o) { clone(d); return; }
+    o._recv(d, ports);
+  }
+  _recv(d, ports) {
+    const seen = new Map(), ps = [];
+    for (const p of ports || []) { const a = adoptPort(p); seen.set(p, a); ps.push(a); }
+    const data = clone(d, seen);
+    setTimeout(() => { if (this._dead) return; if (this._started) fire(this, 'message', {data, ports: ps}, G.MessageEvent); else this._q.push([data, ps]); }, 0);
+  }
+  start() { if (this._started) return; this._started = true; const q = this._q; this._q = []; for (const [data, ps] of q) fire(this, 'message', {data, ports: ps}, G.MessageEvent); }
+  close() { const o = this._other; this._other = null; if (o && o._other === this) o._other = null; LOCAL_PORTS.delete(this); }
 }
+MessagePort.prototype[KIND] = 'MessagePort';
 Object.defineProperty(MessagePort.prototype, 'onmessage', {get() { return this._on && this._on.message || null; }, set(f) { if (!this._on) hide(this, '_on', {}); this._on.message = f; this.start(); }, configurable: true});
+defineOn(MessagePort.prototype, ['messageerror']);
+/* transfer: a new port of this realm takes the source port's place in its channel */
+function adoptPort(src) {
+  if (src._dead) throw DOMEx("Failed to execute 'postMessage': A MessagePort could not be cloned because it was detached.", 'DataCloneError');
+  const p = new MessagePort();
+  const peer = src._other;
+  p._other = peer;
+  if (peer) peer._other = p;
+  for (const [d, ps] of src._q) p._q.push([clone(d), ps.map(x => adoptPort(x))]);
+  src._q.length = 0; src._other = null; src._dead = true;
+  if (src._started) p.start();
+  return p;
+}
 class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._other = this.port2; this.port2._other = this.port1; } }
 G.MessagePort = MessagePort; G.MessageChannel = MessageChannel;
-G.BroadcastChannel = class BroadcastChannel extends EventTarget { constructor(n) { super(); this.name = n; } postMessage() {} close() {} };
-defineOn(G.BroadcastChannel.prototype, ['message', 'messageerror']);
-G.postMessage = function (data, origin, transfer) {
-  const d = clone(data);
-  setTimeout(() => fire(G, 'message', {data: d, origin: location.origin, source: G}, G.MessageEvent), 0);
+/* BroadcastChannel: same-origin contexts of this process (pages and workers); the host walks the
+ * contexts and each one clones the message into its own realm */
+const BCS = new Set();
+class BroadcastChannel extends EventTarget {
+  constructor(n) { super(); if (arguments.length < 1) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present."); hide(this, '_name', String(n)); hide(this, '_id', Math.random()); hide(this, '_closed', false); BCS.add(this); }
+  get name() { return this._name; }
+  postMessage(d) { if (this._closed) throw DOMEx("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError'); clone(d); NE.bcPost(this._name, d, this._id); }
+  close() { this._closed = true; BCS.delete(this); }
+}
+defineOn(BroadcastChannel.prototype, ['message', 'messageerror']);
+G.BroadcastChannel = BroadcastChannel;
+G.__ne_bcDeliver = function (name, d, from) {
+  let data, any = false;
+  for (const c of BCS) {
+    if (c._name !== name || c._id === from) continue;
+    if (!any) { any = true; data = clone(d); }
+    const x = data;
+    setTimeout(() => { if (!c._closed) fire(c, 'message', {data: x, origin: location.origin}, G.MessageEvent); }, 0);
+  }
 };
+G.postMessage = function (data, origin, transfer) {
+  const seen = new Map(), ps = [];
+  for (const p of transferList(transfer || (origin && typeof origin === 'object' ? origin : null))) { const a = adoptPort(p); seen.set(p, a); ps.push(a); }
+  const d = clone(data, seen);
+  setTimeout(() => fire(G, 'message', {data: d, origin: location.origin, source: G, ports: ps}, G.MessageEvent), 0);
+};
+
+/* ================= Worker ================= */
+/* A dedicated worker is a second QuickJS context on the same runtime and event loop (no threads):
+ * the host creates it and passes calls across (NE.worker*); each side clones into its own realm. */
+const WORKERS = new Map();
+const baseURL = () => G.document ? G.document.baseURI : DOC_URL;
+class Worker extends EventTarget {
+  constructor(url, opts) {
+    super();
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
+    opts = opts || {};
+    let abs;
+    try { abs = new URL(String(url), baseURL()); } catch (e) { throw DOMEx("Failed to construct 'Worker': The URL '" + url + "' is invalid.", 'SyntaxError'); }
+    if (abs.protocol !== 'blob:' && abs.protocol !== 'data:' && abs.origin !== location.origin)
+      throw DOMEx("Failed to construct 'Worker': Script at '" + abs.href + "' cannot be accessed from origin '" + location.origin + "'.", 'SecurityError');
+    const type = opts.type === 'module' ? 'module' : 'classic';
+    const name = opts.name === undefined ? '' : String(opts.name);
+    const id = NE.workerNew(abs.href, name, type);
+    hide(this, '_id', id);
+    WORKERS.set(id, this);
+    const fail = () => setTimeout(() => { fire(this, 'error', {cancelable: true}); this.terminate(); }, 0);
+    if (abs.protocol === 'blob:') {
+      const b = BLOBS.get(abs.href);
+      if (!b) fail(); else { const t = NE.utf8Decode(b._b); setTimeout(() => NE.workerPost(id, 'run', t, null), 0); }
+      return;
+    }
+    rawFetch('GET', abs.href, '', null, {credentials: true, rtype: 'Script'}, (status, st, u, headers, buf, err) => {
+      if (!WORKERS.has(id)) return;
+      if (err || status < 200 || status > 299) { if (C.NE.pageInfo().debug) NE.log('worker script failed: ' + abs.href + ' ' + (err || status)); fail(); return; }
+      NE.workerPost(id, 'run', NE.utf8Decode(buf), u);
+    });
+  }
+  postMessage(d, t) { if (!WORKERS.has(this._id)) { clone(d); return; } NE.workerPost(this._id, 'message', d, transferList(t)); }
+  terminate() { if (!WORKERS.delete(this._id)) return; NE.workerClose(this._id); }
+}
+defineOn(Worker.prototype, ['message', 'messageerror', 'error']);
+G.Worker = Worker;
+/* the host calls this when a worker of this context posts a message or fails */
+G.__ne_workerEvent = function (id, kind, d, ports) {
+  const w = WORKERS.get(id);
+  if (!w) return;
+  if (kind === 'message') {
+    const seen = new Map(), ps = [];
+    for (const p of ports || []) { const a = adoptPort(p); seen.set(p, a); ps.push(a); }
+    const data = clone(d, seen);
+    setTimeout(() => { if (WORKERS.has(id)) fire(w, 'message', {data, ports: ps}, G.MessageEvent); }, 0);
+  } else if (kind === 'error') {
+    const i = clone(d);
+    setTimeout(() => {
+      if (!WORKERS.has(id)) return;
+      const ev = new G.ErrorEvent('error', {cancelable: true, message: i.message, filename: i.filename, lineno: i.lineno, colno: i.colno});
+      if (dispatch(w, ev) && C.NE.pageInfo().debug) NE.log('worker error (unhandled): ' + i.message);
+    }, 0);
+  } else if (kind === 'loadfail') setTimeout(() => { if (WORKERS.has(id)) { fire(w, 'error', {cancelable: true}); w.terminate(); } }, 0);
+  else if (kind === 'closed') WORKERS.delete(id);
+};
+G.__ne_ctxShutdown = () => { for (const p of LOCAL_PORTS) { const o = p._other; p._dead = true; p._other = null; if (o && o._other === p) o._other = null; } LOCAL_PORTS.clear(); for (const c of BCS) c._closed = true; BCS.clear(); for (const id of [...WORKERS.keys()]) WORKERS.get(id).terminate(); };
 
 /* ================= custom elements ================= */
 const CE_REG = C.CE_REG;
@@ -1107,6 +1249,59 @@ G.DOMParser = class DOMParser {
 };
 G.XMLSerializer = class XMLSerializer { serializeToString(n) { return C.serialize(n); } };
 
+/* ================= Web Locks ================= */
+/* the lock manager is the host's (one per origin across pages and workers); here: this context's
+ * requests by id, granted / stolen through __ne_lockGrant / __ne_lockStolen */
+const LOCKREQ = new Map();
+let LOCKID = 0;
+class Lock { constructor(name, mode) { this.name = name; this.mode = mode; } }
+G.Lock = Lock; G.LockManager = function LockManager() {};
+function lockDone(id) { if (LOCKREQ.delete(id)) NE.lockRelease(id); }
+const locks = {
+  request(name, o, cb) {
+    if (typeof o === 'function') { cb = o; o = {}; }
+    o = o || {};
+    name = String(name);
+    if (typeof cb !== 'function') return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': The callback provided as parameter 2 is not a function."));
+    if (name.startsWith('-')) return Promise.reject(DOMEx("Failed to execute 'request' on 'LockManager': Names cannot start with '-'.", 'NotSupportedError'));
+    const mode = o.mode === 'shared' ? 'shared' : 'exclusive';
+    if (o.steal && o.ifAvailable) return Promise.reject(DOMEx("Failed to execute 'request' on 'LockManager': The 'steal' and 'ifAvailable' options cannot be used together.", 'NotSupportedError'));
+    if (o.steal && mode !== 'exclusive') return Promise.reject(DOMEx("Failed to execute 'request' on 'LockManager': The 'steal' option may only be used with 'exclusive' locks.", 'NotSupportedError'));
+    if (o.signal && (o.steal || o.ifAvailable)) return Promise.reject(DOMEx("Failed to execute 'request' on 'LockManager': The 'signal' and 'steal' or 'ifAvailable' options cannot be used together.", 'NotSupportedError'));
+    if (o.signal && o.signal.aborted) return Promise.reject(o.signal.reason);
+    return new Promise((resolve, reject) => {
+      const id = ++LOCKID;
+      const e = {name, mode, cb, resolve, reject, signal: o.signal || null, granted: false, stolen: false};
+      LOCKREQ.set(id, e);
+      if (e.signal) { e.onAbort = () => { if (e.granted || !LOCKREQ.has(id)) return; lockDone(id); reject(e.signal.reason); }; e.signal.addEventListener('abort', e.onAbort); }
+      if (!NE.lockRequest(id, name, mode === 'shared', o.ifAvailable ? 1 : o.steal ? 2 : 0)) {
+        LOCKREQ.delete(id);
+        setTimeout(() => { let r; try { r = Promise.resolve(cb(null)); } catch (x) { r = Promise.reject(x); } r.then(resolve, reject); }, 0);
+      }
+    });
+  },
+  query() { return Promise.resolve(JSON.parse(NE.lockQuery())); },
+};
+G.__ne_lockGrant = function (id) {
+  const e = LOCKREQ.get(id);
+  if (!e) { NE.lockRelease(id); return; }
+  e.granted = true;
+  if (e.signal) e.signal.removeEventListener('abort', e.onAbort);
+  setTimeout(() => {
+    if (e.stolen) return;
+    let r;
+    try { r = Promise.resolve(e.cb(new Lock(e.name, e.mode))); } catch (x) { r = Promise.reject(x); }
+    r.then(v => { lockDone(id); e.resolve(v); }, x => { lockDone(id); e.reject(x); });
+  }, 0);
+};
+G.__ne_lockStolen = function (id) {
+  const e = LOCKREQ.get(id);
+  if (!e) return;
+  e.stolen = true;
+  LOCKREQ.delete(id);
+  e.reject(DOMEx('The lock request was aborted: the lock was stolen.', 'AbortError'));
+};
+
 /* ================= navigator, screen, misc ================= */
 const UA = NE.ua();
 let LANG = 'en-US';
@@ -1129,7 +1324,7 @@ G.navigator = {
   geolocation: {getCurrentPosition(ok, err) { if (G.__ne_geo) setTimeout(() => ok({coords: G.__ne_geo, timestamp: Date.now()}), 0); else if (err) setTimeout(() => err({code: 1, message: 'User denied Geolocation'}), 0); }, watchPosition() { return 0; }, clearWatch() {}},
   connection: {effectiveType: '4g', downlink: 10, rtt: 50, saveData: false, type: 'wifi', addEventListener() {}, removeEventListener() {}},
   credentials: {get() { return Promise.resolve(null); }, store() { return Promise.resolve(); }, create() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); }, preventSilentAccess() { return Promise.resolve(); }},
-  locks: {request(n, o, cb) { cb = cb || o; return Promise.resolve().then(() => cb({name: n})); }, query() { return Promise.resolve({held: [], pending: []}); }},
+  locks,
   wakeLock: {request() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); }},
   getBattery() { return Promise.resolve({charging: true, level: 1, chargingTime: 0, dischargingTime: Infinity, addEventListener() {}}); },
   getGamepads() { return []; }, requestMIDIAccess() { return Promise.reject(DOMEx('not supported', 'NotSupportedError')); },
@@ -1141,8 +1336,7 @@ G.Navigator = function Navigator() {};
 G.screen = {width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, isExtended: false, orientation: {type: 'landscape-primary', angle: 0, addEventListener() {}, removeEventListener() {}, lock() { return Promise.reject(); }, unlock() {}}, addEventListener() {}, removeEventListener() {}};
 G.Screen = function Screen() {};
 G.Notification = class Notification extends EventTarget { constructor(t, o) { super(); this.title = t; Object.assign(this, o || {}); } close() {} static get permission() { return 'denied'; } static requestPermission() { return Promise.resolve('denied'); } };
-G.Worker = class Worker extends EventTarget { constructor(u) { super(); throw DOMEx('slimium-native: Web Workers are not supported yet', 'NotSupportedError'); } };
-G.SharedWorker = G.Worker;
+G.SharedWorker = class SharedWorker extends EventTarget { constructor() { super(); throw DOMEx('slimium-native: SharedWorker is not supported (dedicated Worker is)', 'NotSupportedError'); } };
 G.CSS = {supports(p, v) { return true; }, escape(s) { return String(s).replace(/([\0-\x1f\x7f]|^-?\d)|^-$|[^\x80-\uffff\w-]/g, (m, c) => c ? (c === '\0' ? '\ufffd' : '\\' + c.charCodeAt(c.length - 1).toString(16) + ' ') : '\\' + m); }, registerProperty() {}, px: v => v + 'px', highlights: new Map()};
 G.CSSStyleSheet = class CSSStyleSheet { constructor() { this.cssRules = []; this.rules = this.cssRules; this.disabled = false; } insertRule(r, i) { this.cssRules.splice(i || 0, 0, {cssText: r}); return i || 0; } deleteRule(i) { this.cssRules.splice(i, 1); } replace(t) { return Promise.resolve(this); } replaceSync() {} addRule() { return -1; } removeRule() {} };
 G.CSSRule = function CSSRule() {}; G.StyleSheet = function StyleSheet() {}; G.MediaList = function MediaList() {}; G.StyleSheetList = function StyleSheetList() {};
@@ -1257,5 +1451,5 @@ G.XPathResult = {ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, U
 G.WeakRef = G.WeakRef || class WeakRef { constructor(o) { this._o = o; } deref() { return this._o; } };
 G.FinalizationRegistry = G.FinalizationRegistry || class FinalizationRegistry { register() {} unregister() {} };
 defineOn(G, WINEVENTS.concat(C.ONEVENTS));
-G.__ne_web = {URL, parseHeaders, hdrLines, rawFetch, BLOBS, reportError, navigate, Headers, bytesOf, Blob, clone, get DOC_URL() { return DOC_URL; }};
+G.__ne_web = {URL, parseHeaders, hdrLines, rawFetch, BLOBS, reportError, navigate, Headers, bytesOf, Blob, clone, copyBuf, KIND, LOCAL_PORTS, transferList, adoptPort, get DOC_URL() { return DOC_URL; }};
 })();

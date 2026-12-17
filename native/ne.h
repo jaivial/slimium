@@ -192,7 +192,5 @@ void ne_wasm_install(JSContext *ctx);   /* lazy global accessor, per context */
 void ne_wasm_ctx_free(JSContext *ctx);  /* before JS_FreeContext */
 void **ne_js_slot(JSContext *ctx);      /* per-context pointer owned by ne_wasm.c (NULL if none) */
 int  ne_js_interrupted(void);           /* the current JS task ran past SLIM_NATIVE_JS_BUDGET_MS */
-extern const char ne_dom_js[];
-extern const unsigned int ne_dom_js_len;
 
 #endif

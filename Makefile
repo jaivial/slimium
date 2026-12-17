@@ -20,7 +20,7 @@ LIBSRCS := src/qr.c src/crypto.c src/util.c src/json.c src/b64.c src/ws.c src/co
 HDRS := $(wildcard src/*.h)
 
 .PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan asan-native bench size native test-native
-MODULE_TESTS := tests/native_wasm.sh tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
+MODULE_TESTS := tests/native_wasm.sh tests/native_worker.sh tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
 # NATIVE=0 skips the optional no-render engine (build/slimium-native, see docs/NATIVE.md)
 NATIVE ?= 1
 ifeq ($(NATIVE),1)
@@ -44,7 +44,8 @@ NATIVE_BIN := $(BUILD)/slimium-native
 NATIVE_SRCS := $(wildcard native/*.c)
 NATIVE_QJS := quickjs libregexp libunicode dtoa
 NATIVE_LIB := util json b64 crypto
-NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_intl.js native/js/dom_idb.js native/js/dom_page.js native/js/dom_tail.js
+# order = the JS_* part ids in native/ne_page.c (a page and a worker bundle are put together from them)
+NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_intl.js native/js/dom_idb.js native/js/dom_page.js native/js/dom_worker.js native/js/dom_tail.js
 NATIVE_OBJS := $(NATIVE_SRCS:native/%.c=$(BUILD)/native/%.o) $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o) $(NATIVE_LIB:%=$(BUILD)/native/lib/%.o) $(BUILD)/native/dom_js.o $(BUILD)/native/wasm_js.o
 QJS_CFLAGS := -std=gnu11 -D_GNU_SOURCE -w -Os -pipe -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 native: $(NATIVE_BIN)
@@ -57,8 +58,9 @@ $(BUILD)/native/qjs/%.o: native/vendor/quickjs/%.c | $(BUILD)/native/qjs
 $(BUILD)/native/lib/%.o: src/%.c $(HDRS) | $(BUILD)/native/lib
 	$(CC) $(ALLCFLAGS) -c -o $@ $<
 $(BUILD)/native/dom_js.c: $(NATIVE_JS) | $(BUILD)/native
-	{ echo 'const char ne_dom_js[] = {'; cat $(NATIVE_JS) | od -An -v -tx1 | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0x00};'; \
-	  echo 'const unsigned int ne_dom_js_len = sizeof(ne_dom_js) - 1;'; } > $@
+	{ i=0; for f in $(NATIVE_JS); do echo "static const char p$$i[] = {"; od -An -v -tx1 $$f | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0x00};'; i=$$((i+1)); done; \
+	  echo 'const char *const ne_js_part[] = {'; i=0; for f in $(NATIVE_JS); do echo "p$$i,"; i=$$((i+1)); done; echo '};'; \
+	  echo 'const unsigned int ne_js_part_len[] = {'; i=0; for f in $(NATIVE_JS); do echo "sizeof p$$i - 1,"; i=$$((i+1)); done; echo '};'; } > $@
 $(BUILD)/native/dom_js.o: $(BUILD)/native/dom_js.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 # the WebAssembly JS API: a separate string, compiled only when a page first touches WebAssembly
@@ -72,6 +74,7 @@ $(NATIVE_BIN): $(NATIVE_OBJS)
 test-native: all
 	bash tests/native.sh
 	bash tests/native_wasm.sh
+	bash tests/native_worker.sh
 
 $(BUILD)/unit: tests/unit.c $(LIBSRCS) $(HDRS) | $(BUILD)
 	$(CC) $(STD) $(WARN) -O1 -g -Isrc -o $@ tests/unit.c $(LIBSRCS)
