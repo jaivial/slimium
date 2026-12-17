@@ -19,9 +19,15 @@ OBJS := $(SRCS:src/%.c=$(BUILD)/%.o)
 LIBSRCS := src/qr.c src/crypto.c src/util.c src/json.c src/b64.c src/ws.c src/cookiedb.c
 HDRS := $(wildcard src/*.h)
 
-.PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan bench size
+.PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan bench size native test-native
 MODULE_TESTS := tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
+# NATIVE=0 skips the optional no-render engine (build/slimium-native, see docs/NATIVE.md)
+NATIVE ?= 1
+ifeq ($(NATIVE),1)
+all: slimium slimium-chrome native
+else
 all: slimium slimium-chrome
+endif
 
 $(BUILD)/%.o: src/%.c $(HDRS) | $(BUILD)
 	$(CC) $(ALLCFLAGS) -c -o $@ $<
@@ -32,6 +38,33 @@ slimium: $(OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -s -o $@ $(OBJS)
 slimium-chrome: slimium
 	ln -sf slimium slimium-chrome
+
+# ---- slimium-native: C11 core + vendored QuickJS-ng (MIT, native/vendor/quickjs) + dom.js ----
+NATIVE_BIN := $(BUILD)/slimium-native
+NATIVE_SRCS := $(wildcard native/*.c)
+NATIVE_QJS := quickjs libregexp libunicode dtoa
+NATIVE_LIB := util json b64 crypto
+NATIVE_JS := native/js/dom_core.js native/js/dom_html.js native/js/dom_web.js native/js/dom_intl.js native/js/dom_idb.js native/js/dom_page.js native/js/dom_tail.js
+NATIVE_OBJS := $(NATIVE_SRCS:native/%.c=$(BUILD)/native/%.o) $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o) $(NATIVE_LIB:%=$(BUILD)/native/lib/%.o) $(BUILD)/native/dom_js.o
+QJS_CFLAGS := -std=gnu11 -D_GNU_SOURCE -w -Os -pipe -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
+native: $(NATIVE_BIN)
+$(BUILD)/native $(BUILD)/native/qjs $(BUILD)/native/lib:
+	mkdir -p $@
+$(BUILD)/native/%.o: native/%.c native/ne.h $(HDRS) | $(BUILD)/native
+	$(CC) $(STD) $(WARN) $(CFLAGS) -Inative/vendor/quickjs -c -o $@ $<
+$(BUILD)/native/qjs/%.o: native/vendor/quickjs/%.c | $(BUILD)/native/qjs
+	$(CC) $(QJS_CFLAGS) -c -o $@ $<
+$(BUILD)/native/lib/%.o: src/%.c $(HDRS) | $(BUILD)/native/lib
+	$(CC) $(ALLCFLAGS) -c -o $@ $<
+$(BUILD)/native/dom_js.c: $(NATIVE_JS) | $(BUILD)/native
+	{ echo 'const char ne_dom_js[] = {'; cat $(NATIVE_JS) | od -An -v -tx1 | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0x00};'; \
+	  echo 'const unsigned int ne_dom_js_len = sizeof(ne_dom_js) - 1;'; } > $@
+$(BUILD)/native/dom_js.o: $(BUILD)/native/dom_js.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+$(NATIVE_BIN): $(NATIVE_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -s -o $@ $(NATIVE_OBJS) -lm -ldl -lpthread
+test-native: all
+	bash tests/native.sh
 
 $(BUILD)/unit: tests/unit.c $(LIBSRCS) $(HDRS) | $(BUILD)
 	$(CC) $(STD) $(WARN) -O1 -g -Isrc -o $@ tests/unit.c $(LIBSRCS)
@@ -80,9 +113,10 @@ install: all
 	mkdir -p $(PREFIX)/bin
 	install -m 755 slimium $(PREFIX)/bin/slimium
 	ln -sf slimium $(PREFIX)/bin/slimium-chrome
+	if [ -x $(NATIVE_BIN) ]; then install -m 755 $(NATIVE_BIN) $(PREFIX)/bin/slimium-native; fi
 
 uninstall:
-	rm -f $(PREFIX)/bin/slimium $(PREFIX)/bin/slimium-chrome
+	rm -f $(PREFIX)/bin/slimium $(PREFIX)/bin/slimium-chrome $(PREFIX)/bin/slimium-native
 
 clean:
 	rm -rf $(BUILD) slimium slimium-chrome

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Native engine fixture</title>
+<style>.hidden{display:none} #list li{padding:2px}</style>
+<script>window.__early = document.readyState;</script>
+<script src="/app.js"></script>
+</head>
+<body>
+<h1 id="title">Native fixture</h1>
+<p class="intro">Plain <b>text</b> with <a href="/page2.html" id="next">a link</a>.</p>
+<div id="checks">
+  <span id="c-dom">pending</span>
+  <span id="c-timer">pending</span>
+  <span id="c-fetch">pending</span>
+  <span id="c-xhr">pending</span>
+  <span id="c-ws">pending</span>
+  <span id="c-cookie">pending</span>
+  <span id="c-storage">pending</span>
+  <span id="c-dyn">pending</span>
+</div>
+<form id="login" action="/submit" method="post">
+  <label for="user">User</label>
+  <input id="user" name="user" type="text" placeholder="name">
+  <label for="pass">Password</label>
+  <input id="pass" name="pass" type="password">
+  <select id="lang" name="lang"><option value="en">English</option><option value="es">Spanish</option></select>
+  <input id="agree" name="agree" type="checkbox">
+  <textarea id="msg" name="msg"></textarea>
+  <button id="go" type="submit">Sign in</button>
+</form>
+<div id="out"></div>
+<button id="counter" onclick="this.dataset.n=(+this.dataset.n||0)+1;this.textContent='clicked '+this.dataset.n">click me</button>
+<div id="keys"></div>
+<div id="panel" class="hidden">secret panel</div>
+<button id="show" type="button">Show panel</button>
+<ul id="list"></ul>
+<script>
+document.getElementById('c-dom').textContent = 'dom-ok';
+var ul = document.getElementById('list');
+for (var i = 0; i < 400; i++) {
+  var li = document.createElement('li');
+  li.className = 'row r' + (i % 7);
+  li.innerHTML = '<span class="k">item ' + i + '</span> <i>v' + (i * 3) + '</i>';
+  ul.appendChild(li);
+}
+document.getElementById('show').addEventListener('click', function () {
+  document.getElementById('panel').classList.remove('hidden');
+});
+document.getElementById('login').addEventListener('submit', function (ev) {
+  ev.preventDefault();
+  var fd = new URLSearchParams();
+  ['user', 'lang', 'msg'].forEach(function (k) { fd.append(k, document.getElementById(k).value); });
+  fd.append('agree', document.getElementById('agree').checked ? 'yes' : 'no');
+  fetch('/api/echo', {method: 'POST', body: fd.toString(), headers: {'Content-Type': 'application/x-www-form-urlencoded'}})
+    .then(function (r) { return r.json(); })
+    .then(function (j) { document.getElementById('out').textContent = 'submitted:' + j.body; });
+});
+document.getElementById('user').addEventListener('keydown', function (ev) {
+  document.getElementById('keys').textContent += ev.key;
+});
+setTimeout(function () { document.getElementById('c-timer').textContent = 'timer-ok'; }, 50);
+fetch('/api/data').then(function (r) { return r.json(); }).then(function (j) {
+  document.getElementById('c-fetch').textContent = 'fetch-' + j.items.join(',');
+});
+var x = new XMLHttpRequest();
+x.open('GET', '/api/xhr');
+x.onload = function () { document.getElementById('c-xhr').textContent = x.status + '-' + x.responseText; };
+x.send();
+var ws = new WebSocket('ws://' + location.host + '/ws');
+var got = [];
+ws.onmessage = function (m) {
+  got.push(m.data);
+  if (m.data === 'hello') ws.send('ping');
+  else { document.getElementById('c-ws').textContent = 'ws-' + got.join('|'); ws.close(); }
+};
+document.cookie = 'cli=2; path=/';
+document.getElementById('c-cookie').textContent = 'cookie-' + document.cookie.split('; ').sort().join('&');
+localStorage.setItem('k', 'v' + (+(localStorage.getItem('n') || 0) + 1));
+localStorage.setItem('n', String(+(localStorage.getItem('n') || 0) + 1));
+document.getElementById('c-storage').textContent = 'storage-' + localStorage.getItem('k');
+var s = document.createElement('script');
+s.src = '/dyn.js';
+document.head.appendChild(s);
+</script>
+</body>
+</html>

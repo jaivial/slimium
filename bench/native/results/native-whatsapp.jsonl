@@ -1,0 +1,4 @@
+{"engine": "native", "run": 0, "idle": 4.3, "qr_page": "Log in with phone numberic-chevron-right", "title": "WhatsApp", "body_len": 382, "load_s": 2.03, "loaded": 72.7, "phone_form": true, "after": 74.9, "peak": 97.8, "procs": 1}
+{"engine": "native", "run": 1, "idle": 4.3, "qr_page": "Log in with phone numberic-chevron-right", "title": "WhatsApp", "body_len": 382, "load_s": 2.16, "loaded": 73.3, "phone_form": true, "after": 74.6, "peak": 91.6, "procs": 1}
+{"engine": "native", "run": 2, "idle": 4.5, "qr_page": "Log in with phone numberic-chevron-right", "title": "WhatsApp", "body_len": 382, "load_s": 9.59, "loaded": 72.8, "phone_form": true, "after": 75.4, "peak": 100.5, "procs": 1}
+{"summary": {"engine": "native", "site": "whatsapp", "runs": 3, "settle_s": 35.0, "phone_form": [true, true, true], "idle_median_mb": 4.3, "loaded_median_mb": 72.8, "peak_median_mb": 97.8, "after_median_mb": 74.9}}
