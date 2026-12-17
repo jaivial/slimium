@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Same CDP workload against any engine, with PSS sampling of the engine's whole process tree.
 
-  python3 bench/native/workload.py --engine obscura|native --port 9651 [--runs 3] [--url URL] [--site fixture|whatsapp]
+  python3 bench/native/workload.py --engine obscura|native --port 9651 [--runs 3] [--url URL] [--site fixture|whatsapp] [--wasm]
 
 Starts the engine itself (fresh, no profile), drives ONE CDP connection (browser endpoint,
 Target.createTarget + flatten attach), samples PSS (/proc/PID/smaps_rollup, every process in
@@ -10,6 +10,7 @@ the tree) every 100 ms, and prints one JSON line per run plus a median summary:
   loaded    steady PSS --settle s (default 3) after the page is ready (median of the last 1 s of samples)
   peak      max PSS during load + scripted interaction
   after     steady PSS 2 s after the interaction
+  wasm_after  (--wasm, whatsapp) steady PSS 2 s after the page ran its own wasm modules (ML-KEM + url-spoof)
 Stdlib only. Env: OBSCURA (binary), SLIM_NATIVE (binary).
 """
 import argparse, base64, json, os, socket, statistics, struct, subprocess, sys, threading, time
@@ -212,6 +213,16 @@ def interact_whatsapp(ws, sid, log, q):
     log["phone_form"] = bool(wait_for(ws, sid, "!!document.querySelector('input[type=tel],input[aria-label*=phone i],input[aria-label*=tel],[data-testid*=phone] input')", 20000))
 
 
+WA_WASM = ("(async()=>{const K=require('WAKemModule');const kp=await K.generateKeyPairFromSeed(new Uint8Array(64).map((_,i)=>i));"
+           "const e=await K.encapsulate(kp.publicKey);const ss=await K.decapsulate(e.ciphertext,kp.secretKey);"
+           "let sp='n/a (not in this page\\'s resource map)';try{"   # url-spoof module (WAGetUrlSpoofChecksWasm), served on web.whatsapp.com/
+           "const bx=require('bx'),m=await WebAssembly.compileStreaming(fetch(bx.getURL(bx('111117'))));"
+           "const x=new WebAssembly.Instance(m).exports,en=new TextEncoder();"
+           "const p=['g\\u043e\\u043egle.com','ES','en'].map(t=>{const b=en.encode(t+'\\0'),r=x.url_spoof_check_alloc(b.length);new Uint8Array(x.memory.buffer,r,b.length).set(b);return r});"
+           "sp=String(x.url_spoof_check_hostname(p[0],p[1],p[2])!==0)}catch(err){}"
+           "return 'kem '+ss.every((b,i)=>b===e.sharedSecret[i])+', spoof '+sp})()")
+
+
 def run(args, i):
     port = args.port + i % 3
     proc, wsurl = start(args.engine, port)
@@ -250,6 +261,14 @@ def run(args, i):
         time.sleep(2)
         ta = time.time()
         log["after"] = round(statistics.median([s[1] for s in samples if s[0] > ta - 1.0]), 1)
+        if args.wasm and args.site == "whatsapp":   # the page's own wasm users: ML-KEM (liboqs) + url-spoof checks
+            try:
+                log["wasm"] = ev(ws, sid, WA_WASM, 120)
+            except Exception as e:  # noqa: BLE001
+                log["wasm"] = "error: " + str(e)[:200]
+            time.sleep(2)
+            tw = time.time()
+            log["wasm_after"] = round(statistics.median([s[1] for s in samples if s[0] > tw - 1.0]), 1)
         log["peak"] = round(max(s[1] for s in samples), 1)
         log["procs"] = max(s[2] for s in samples)
     except Exception as e:  # noqa: BLE001
@@ -276,6 +295,7 @@ def main():
     ap.add_argument("--site", default="fixture", choices=["fixture", "whatsapp"])
     ap.add_argument("--url", default=None)
     ap.add_argument("--settle", type=float, default=3.0, help="seconds after the page is ready before the steady sample")
+    ap.add_argument("--wasm", action="store_true", help="whatsapp: afterwards run the page's own WebAssembly users and sample again")
     a = ap.parse_args()
     if not a.url:
         a.url = "https://web.whatsapp.com/login/" if a.site == "whatsapp" else "http://127.0.0.1:8680/index.html"
@@ -289,7 +309,7 @@ def main():
         v = [l.get(k) for l in logs]
         if any(x is not None for x in v):
             summ[k] = v
-    for k in ("idle", "loaded", "peak", "after"):
+    for k in ("idle", "loaded", "peak", "after", "wasm_after"):
         v = [l[k] for l in logs if k in l]
         if v:
             summ[k + "_median_mb"] = round(statistics.median(v), 1)

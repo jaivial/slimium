@@ -1020,6 +1020,7 @@ G.__ne_boot = function (info) {
 };
 G.__ne_unload = function () {
   try { fire(G, 'pagehide', {persisted: false}, G.PageTransitionEvent); fire(G, 'unload'); } catch (e) {}
+  try { G.__ne_idbFlush(); } catch (e) {}
 };
 G.__ne_hash = function (oldU, newU) {
   G.__ne_setURL(newU);

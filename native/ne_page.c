@@ -24,14 +24,22 @@ int ne_port;
 static long long js_deadline;
 static int js_budget_ms = 30000;
 
-/* per JS context state: owner of timers, fetches and sockets started by page JS */
+/* per JS context state: owner of timers, fetches and sockets started by page JS. A dedicated
+ * worker is one more context of the same page (worker=1): same runtime, same loop, same thread. */
 typedef struct jsc {
     page_t *p;
     JSContext *ctx;
     int gen;
-    JSValue builder[5];
     int dead;
+    void *wasm;             /* ne_wasm.c per-context state */
+    int worker, module;     /* worker context; module worker */
+    long wid;
+    struct jsc *parent;     /* the context that created this worker (page or worker) */
+    struct jsc *wnext;      /* live workers */
+    char *wurl, *wname;
 } jsc;
+static jsc *WK;             /* live (not yet freed) workers */
+static long wseq;
 
 /* pending async CDP replies (JS answers later through __ne.reply) */
 typedef struct tok { long id; page_t *p; cdp_conn *c; char sid[40]; long msg; struct tok *next; } tok;
@@ -43,6 +51,11 @@ static void report_exc(JSContext *ctx);
 static void schedule_trim(int ms);
 
 /* ---------------- helpers ---------------- */
+static int ne_debug(void) {
+    static int dbg = -1;
+    if (dbg < 0) { const char *e = getenv("SLIM_NATIVE_DEBUG"); dbg = e && *e && strcmp(e, "0"); }
+    return dbg;
+}
 static jsc *J(JSContext *ctx) { return JS_GetContextOpaque(ctx); }
 static page_t *P(JSContext *ctx) { jsc *j = J(ctx); return j && !j->dead ? j->p : NULL; }
 
@@ -75,10 +88,12 @@ static char *jbytes(JSContext *ctx, JSValueConst v, size_t *len) {
 }
 
 static void js_enter(void) { js_deadline = ne_now_ms() + js_budget_ms; }
+int ne_js_interrupted(void) { return js_deadline && ne_now_ms() > js_deadline; }
 static int interrupt(JSContext *r, void *op) {
     (void)r; (void)op;
-    return js_deadline && ne_now_ms() > js_deadline;
+    return ne_js_interrupted();
 }
+void **ne_js_slot(JSContext *ctx) { jsc *j = J(ctx); return j ? &j->wasm : NULL; }
 
 /* call global function name(args) in ctx; reports exceptions; returns value (caller frees) */
 static JSValue call_global(JSContext *ctx, const char *name, int argc, JSValueConst *argv) {
@@ -147,12 +162,19 @@ static void tok_fail_page(page_t *p, const char *msg) {
 #define FN(name) static JSValue name(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 #define UNUSED_ARGS (void)this_val; (void)argc; (void)argv; (void)ctx
 
-FN(n_log) { UNUSED_ARGS; char *s = jstr(ctx, argv[0], NULL); fprintf(stderr, "[js] %s\n", s); free(s); return JS_UNDEFINED; }
+FN(n_log) {
+    UNUSED_ARGS; char *s = jstr(ctx, argv[0], NULL);
+    jsc *j = J(ctx);
+    if (j && j->worker) fprintf(stderr, "[worker %ld %s] %s\n", j->wid, j->wname, s); else fprintf(stderr, "[js] %s\n", s);
+    free(s); return JS_UNDEFINED;
+}
 
 FN(n_emit) {
     UNUSED_ARGS;
     page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
     char *d = JS_IsNull(argv[0]) || JS_IsUndefined(argv[0]) ? NULL : jstr(ctx, argv[0], NULL);
+    /* a worker is not the page's execution context: only its network events reach the page */
+    if (J(ctx)->worker && (!d || strcmp(d, "Network"))) { free(d); return JS_UNDEFINED; }
     char *m = jstr(ctx, argv[1], NULL), *pr = jstr(ctx, argv[2], NULL);
     cdp_event_page(p, d, m, pr);
     free(d); free(m); free(pr);
@@ -257,7 +279,7 @@ FN(n_fetch) {
     size_t bl = 0; char *body = JS_IsNull(argv[4]) || JS_IsUndefined(argv[4]) ? NULL : jbytes(ctx, argv[4], &bl);
     ne_fetch_opts o = {0};
     o.method = m; o.headers = h; o.body = body; o.body_len = bl;
-    o.referrer = p->url;
+    o.referrer = J(ctx)->worker ? J(ctx)->wurl : p->url;
     o.credentials = argc > 5 ? jbool_prop(ctx, argv[5], "credentials") : 1;
     o.no_redirect = argc > 5 ? jbool_prop(ctx, argv[5], "manual") : 0;
     char *rtype = argc > 5 ? jstr_prop(ctx, argv[5], "rtype") : NULL;
@@ -463,7 +485,7 @@ static void nav_later(void *ud, long id) {
 }
 FN(n_navigate) {
     UNUSED_ARGS;
-    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    page_t *p = P(ctx); if (!p || J(ctx)->worker) return JS_UNDEFINED;
     navreq *n = calloc(1, sizeof *n);
     n->p = p;
     n->url = jstr(ctx, argv[0], NULL);
@@ -477,7 +499,7 @@ FN(n_navigate) {
 static void hist_push(page_t *p, const char *url, int replace);
 FN(n_pushState) {
     UNUSED_ARGS;
-    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    page_t *p = P(ctx); if (!p || J(ctx)->worker) return JS_UNDEFINED;
     char *u = jstr(ctx, argv[0], NULL);
     int rep = JS_ToBool(ctx, argv[1]);
     hist_push(p, u, rep);
@@ -491,7 +513,7 @@ FN(n_pushState) {
 }
 FN(n_historyGo) {
     UNUSED_ARGS;
-    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    page_t *p = P(ctx); if (!p || J(ctx)->worker) return JS_UNDEFINED;
     int32_t d; JS_ToInt32(ctx, &d, argv[0]);
     int ni = p->hidx + d;
     if (d == 0 || ni < 0 || ni >= p->nhist) { if (!d) { navreq *n = calloc(1, sizeof *n); n->p = p; n->url = xstrdup(p->url); n->method = xstrdup("GET"); n->mode = 1; loop_timer(0, nav_later, n, 0); } return JS_UNDEFINED; }
@@ -513,7 +535,17 @@ FN(n_evalScript) {
     char *f = argc > 1 ? jstr(ctx, argv[1], NULL) : xstrdup("<script>");
     int module = argc > 2 && JS_ToBool(ctx, argv[2]);
     js_enter();
-    JSValue r = JS_Eval(ctx, s, n, f, module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
+    JSValue r;
+    if (module) {
+        /* compile first so import.meta.url is the script's URL (module workers resolve with it) */
+        r = JS_Eval(ctx, s, n, f, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (!JS_IsException(r)) {
+            JSValue meta = JS_GetImportMeta(ctx, JS_VALUE_GET_PTR(r));
+            if (!JS_IsException(meta)) JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, f));
+            JS_FreeValue(ctx, meta);
+            r = JS_EvalFunction(ctx, r);
+        }
+    } else r = JS_Eval(ctx, s, n, f, JS_EVAL_TYPE_GLOBAL);
     free(s); free(f);
     return r;
 }
@@ -530,7 +562,7 @@ FN(n_random) {
 }
 FN(n_title) {
     UNUSED_ARGS;
-    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    page_t *p = P(ctx); if (!p || J(ctx)->worker) return JS_UNDEFINED;
     char *t = jstr(ctx, argv[0], NULL);
     if (!p->title || strcmp(p->title, t)) { free(p->title); p->title = t; cdp_targets_changed(p); }
     else free(t);
@@ -538,7 +570,7 @@ FN(n_title) {
 }
 FN(n_loaded) {
     UNUSED_ARGS;
-    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    page_t *p = P(ctx); if (!p || J(ctx)->worker) return JS_UNDEFINED;
     char *st = jstr(ctx, argv[0], NULL);
     char b[160];
     snprintf(b, sizeof b, "{\"timestamp\":%.6f}", ne_now_hr() / 1000.0);
@@ -754,7 +786,230 @@ FN(n_pageInfo) {
     JS_SetPropertyStr(ctx, o, "tz", JS_NewString(ctx, tzb));
     const char *dbg = getenv("SLIM_NATIVE_DEBUG");
     JS_SetPropertyStr(ctx, o, "debug", JS_NewBool(ctx, dbg && *dbg && strcmp(dbg, "0")));
+    jsc *j = J(ctx);
+    JS_SetPropertyStr(ctx, o, "worker", JS_NewBool(ctx, j->worker));
+    if (j->worker) JS_SetPropertyStr(ctx, o, "workerType", JS_NewString(ctx, j->module ? "module" : "classic"));
     return o;
+}
+
+/* ---------------- workers ---------------- */
+static JSContext *new_context(page_t *p, jsc *worker_of, const char *url, const char *name, int module);
+static void jsc_drop_io(jsc *j);
+static void lk_drop_ctx(jsc *j);
+/* call a global function of another context without reporting: an exception stays pending on the
+ * runtime, so returning JS_EXCEPTION hands it to the JS caller unchanged */
+static JSValue call_raw(JSContext *c, const char *name, int argc, JSValueConst *argv) {
+    JSValue g = JS_GetGlobalObject(c);
+    JSValue f = JS_GetPropertyStr(c, g, name);
+    JSValue r = JS_IsFunction(c, f) ? JS_Call(c, f, g, argc, argv) : JS_UNDEFINED;
+    JS_FreeValue(c, f); JS_FreeValue(c, g);
+    return r;
+}
+static jsc *worker_find(long id) { for (jsc *w = WK; w; w = w->wnext) if (w->wid == id) return w; return NULL; }
+static void worker_free_later(void *ud, long id) {
+    (void)id;
+    jsc *w = ud;
+    for (jsc **pp = &WK; *pp; pp = &(*pp)->wnext) if (*pp == w) { *pp = w->wnext; break; }
+    ne_wasm_ctx_free(w->ctx);
+    JS_FreeContext(w->ctx);
+    schedule_trim(500);
+    /* the jsc stays allocated (tiny): pending jobs of the context may still reach a native */
+}
+/* stop a worker: its children first, then its ports/channels, timers, fetches and sockets; the
+ * context is freed on the next loop turn (the worker may be the caller: self.close()) */
+static void worker_kill(jsc *w) {
+    if (w->dead) return;
+    if (ne_debug()) fprintf(stderr, "[worker %ld] terminated\n", w->wid);
+    for (jsc *c = WK; c; c = c->wnext) if (c->parent == w) worker_kill(c);
+    long long dl = js_deadline;
+    JS_FreeValue(w->ctx, call_global(w->ctx, "__ne_ctxShutdown", 0, NULL));
+    js_deadline = dl;
+    w->dead = 1;
+    jsc_drop_io(w);
+    lk_drop_ctx(w);
+    loop_timer(0, worker_free_later, w, 0);
+}
+static void workers_of_page_kill(page_t *p) {
+    for (jsc *w = WK; w; w = w->wnext) if (w->p == p && !w->dead) worker_kill(w);
+}
+/* workerNew(url, name, type) -> id; the caller (page or worker) is the parent */
+FN(n_workerNew) {
+    UNUSED_ARGS;
+    page_t *p = P(ctx); if (!p) return JS_ThrowTypeError(ctx, "no page");
+    char *u = jstr(ctx, argv[0], NULL), *nm = jstr(ctx, argv[1], NULL), *ty = jstr(ctx, argv[2], NULL);
+    long long dl = js_deadline;
+    JSContext *wc = new_context(p, J(ctx), u, nm, !strcmp(ty, "module"));
+    js_deadline = dl;
+    free(u); free(nm); free(ty);
+    return JS_NewInt64(ctx, J(wc)->wid);
+}
+/* workerPost(id, kind, data, ports): parent -> worker; the worker clones into its realm now */
+FN(n_workerPost) {
+    UNUSED_ARGS;
+    int64_t id; JS_ToInt64(ctx, &id, argv[0]);
+    jsc *w = worker_find((long)id);
+    if (!w || w->dead || w->parent != J(ctx)) return JS_UNDEFINED;
+    JSValue a[3] = {argv[1], argv[2], argc > 3 ? argv[3] : JS_UNDEFINED};
+    return call_raw(w->ctx, "__ne_workerInbox", 3, a);
+}
+/* workerToParent(kind, data, ports): worker -> the context that created it */
+FN(n_workerToParent) {
+    UNUSED_ARGS;
+    jsc *w = J(ctx);
+    if (!w->worker || w->dead || !w->parent || w->parent->dead) return JS_UNDEFINED;
+    JSValue a[4] = {JS_NewInt64(ctx, w->wid), argv[0], argv[1], argc > 2 ? argv[2] : JS_UNDEFINED};
+    JSValue r = call_raw(w->parent->ctx, "__ne_workerEvent", 4, a);
+    return r;
+}
+/* workerClose(id): terminate() from the parent; -1 = self.close() */
+FN(n_workerClose) {
+    UNUSED_ARGS;
+    int64_t id; JS_ToInt64(ctx, &id, argv[0]);
+    jsc *w = id < 0 ? J(ctx) : worker_find((long)id);
+    if (!w || !w->worker || w->dead || (id >= 0 && w->parent != J(ctx))) return JS_UNDEFINED;
+    if (id < 0 && w->parent && !w->parent->dead) {
+        JSValue a[4] = {JS_NewInt64(ctx, w->wid), JS_NewString(ctx, "closed"), JS_UNDEFINED, JS_UNDEFINED};
+        JSValue r = call_raw(w->parent->ctx, "__ne_workerEvent", 4, a);
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r); JS_FreeValue(ctx, a[1]);
+    }
+    worker_kill(w);
+    return JS_UNDEFINED;
+}
+/* the page's IndexedDB backend, shared with its workers */
+FN(n_idbShared) {
+    UNUSED_ARGS;
+    page_t *p = P(ctx);
+    if (!p || !p->js) return JS_ThrowTypeError(ctx, "InvalidStateError: no document");
+    return call_raw(p->js, "__ne_idbBackend", 0, NULL);
+}
+/* BroadcastChannel: deliver to every same-origin context (pages and workers) */
+FN(n_bcPost) {
+    UNUSED_ARGS;
+    page_t *p = P(ctx); if (!p) return JS_UNDEFINED;
+    char *o = url_origin(p->url);
+    JSValue a[3] = {argv[0], argv[1], argv[2]};
+    JSContext *targets[256]; int n = 0;
+    for (page_t *q = ne_pages; q && n < 256; q = q->next) {
+        if (!q->js || q->closed) continue;
+        char *qo = url_origin(q->url);
+        if (!strcmp(o, qo)) {
+            targets[n++] = q->js;
+            for (jsc *w = WK; w && n < 256; w = w->wnext) if (w->p == q && !w->dead) targets[n++] = w->ctx;
+        }
+        free(qo);
+    }
+    free(o);
+    for (int i = 0; i < n; i++) {
+        JSValue r = call_raw(targets[i], "__ne_bcDeliver", 3, a);
+        if (JS_IsException(r)) report_exc(targets[i]);
+        JS_FreeValue(targets[i], r);
+    }
+    return JS_UNDEFINED;
+}
+/* ---------------- Web Locks (navigator.locks) ----------------
+ * One lock manager per origin for all of its contexts (pages and workers), kept here so no realm
+ * holds another's objects. A context asks with its own request id; the grant, a steal and the
+ * release go back to that context through __ne_lockGrant / __ne_lockStolen. A context that dies
+ * (worker terminated, document unloaded) loses its locks and its queued requests. */
+typedef struct lk { long id; jsc *j; char *origin, *name; int shared, held; } lk;
+static lk *LK; static int nlk, clk;
+static void lk_del(int i) { free(LK[i].origin); free(LK[i].name); memmove(LK + i, LK + i + 1, sizeof *LK * (size_t)(nlk - i - 1)); nlk--; }
+static void lk_call(jsc *j, const char *fn, long id) {
+    if (j->dead) return;
+    JSValue a = JS_NewInt64(j->ctx, id);
+    long long dl = js_deadline;
+    JS_FreeValue(j->ctx, call_global(j->ctx, fn, 1, &a));
+    js_deadline = dl;
+}
+static void lk_grant_pass(const char *origin, const char *name) {
+    int hx = 0, hs = 0;
+    for (int i = 0; i < nlk; i++) if (LK[i].held && !strcmp(LK[i].origin, origin) && !strcmp(LK[i].name, name)) { if (LK[i].shared) hs++; else hx++; }
+    long ids[64]; jsc *js[64]; int n = 0;
+    for (int i = 0; i < nlk && n < 64 && !hx; i++) {
+        lk *e = &LK[i];
+        if (e->held || strcmp(e->origin, origin) || strcmp(e->name, name)) continue;
+        if (!e->shared && hs) break;
+        e->held = 1;
+        if (e->shared) hs++; else hx++;
+        ids[n] = e->id; js[n] = e->j; n++;
+    }
+    for (int i = 0; i < n; i++) lk_call(js[i], "__ne_lockGrant", ids[i]);
+}
+static void lk_drop_ctx(jsc *j) {
+    char *names[128], *origins[128]; int n = 0;
+    for (int i = 0; i < nlk;) {
+        if (LK[i].j != j) { i++; continue; }
+        if (n < 128) { names[n] = LK[i].name; origins[n] = LK[i].origin; n++; LK[i].name = LK[i].origin = NULL; }
+        lk_del(i);
+    }
+    for (int i = 0; i < n; i++) { lk_grant_pass(origins[i], names[i]); free(names[i]); free(origins[i]); }
+}
+/* lockRequest(id, name, shared, flag 0|1 ifAvailable|2 steal) -> false when ifAvailable and busy */
+FN(n_lockRequest) {
+    UNUSED_ARGS;
+    page_t *p = P(ctx); if (!p) return JS_FALSE;
+    int64_t id; int32_t flag = 0;
+    JS_ToInt64(ctx, &id, argv[0]); JS_ToInt32(ctx, &flag, argv[3]);
+    char *name = jstr(ctx, argv[1], NULL), *origin = url_origin(p->url);
+    int shared = JS_ToBool(ctx, argv[2]);
+    if (flag == 2) {
+        for (int i = 0; i < nlk;) {
+            if (LK[i].held && !strcmp(LK[i].origin, origin) && !strcmp(LK[i].name, name)) { jsc *oj = LK[i].j; long oid = LK[i].id; lk_del(i); lk_call(oj, "__ne_lockStolen", oid); }
+            else i++;
+        }
+    } else if (flag == 1) {
+        int busy = 0;
+        for (int i = 0; i < nlk && !busy; i++)
+            if (!strcmp(LK[i].origin, origin) && !strcmp(LK[i].name, name) && (!LK[i].held || !shared || !LK[i].shared)) busy = 1;
+        if (busy) { free(name); free(origin); return JS_FALSE; }
+    }
+    if (nlk == clk) { clk = clk ? clk * 2 : 16; LK = xrealloc(LK, sizeof *LK * (size_t)clk); }
+    if (flag == 2) {   /* a steal is granted at once, ahead of the queue */
+        memmove(LK + 1, LK, sizeof *LK * (size_t)nlk); nlk++;
+        LK[0] = (lk){(long)id, J(ctx), origin, name, shared, 1};
+        lk_call(J(ctx), "__ne_lockGrant", (long)id);
+        return JS_TRUE;
+    }
+    LK[nlk++] = (lk){(long)id, J(ctx), origin, name, shared, 0};
+    char *o2 = xstrdup(origin), *n2 = xstrdup(name);
+    lk_grant_pass(o2, n2);
+    free(o2); free(n2);
+    return JS_TRUE;
+}
+FN(n_lockRelease) {
+    UNUSED_ARGS;
+    int64_t id; JS_ToInt64(ctx, &id, argv[0]);
+    for (int i = 0; i < nlk; i++) if (LK[i].j == J(ctx) && LK[i].id == (long)id) {
+        char *o = LK[i].origin, *n = LK[i].name;
+        LK[i].origin = LK[i].name = NULL;
+        lk_del(i);
+        lk_grant_pass(o, n);
+        free(o); free(n);
+        break;
+    }
+    return JS_UNDEFINED;
+}
+FN(n_lockQuery) {
+    UNUSED_ARGS;
+    page_t *p = P(ctx); if (!p) return JS_NewString(ctx, "{\"held\":[],\"pending\":[]}");
+    char *origin = url_origin(p->url);
+    sbuf b = {0};
+    for (int pass = 1; pass >= 0; pass--) {
+        sb_puts(&b, pass ? "{\"held\":[" : "],\"pending\":[");
+        int first = 1;
+        for (int i = 0; i < nlk; i++) {
+            if (LK[i].held != pass || strcmp(LK[i].origin, origin)) continue;
+            if (!first) sb_putc(&b, ',');
+            first = 0;
+            sb_puts(&b, "{\"name\":"); sb_jstrz(&b, LK[i].name);
+            sb_printf(&b, ",\"mode\":\"%s\",\"clientId\":\"%s%ld\"}", LK[i].shared ? "shared" : "exclusive", LK[i].j->worker ? "worker-" : "page-", LK[i].j->worker ? LK[i].j->wid : (long)LK[i].j->gen);
+        }
+    }
+    sb_puts(&b, "]}");
+    JSValue r = JS_NewStringLen(ctx, b.p, b.n);
+    sb_free(&b); free(origin);
+    return r;
 }
 
 static const JSCFunctionListEntry ne_funcs[] = {
@@ -772,6 +1027,9 @@ static const JSCFunctionListEntry ne_funcs[] = {
     JS_CFUNC_DEF("utf8Encode", 1, n_utf8Encode), JS_CFUNC_DEF("utf8Decode", 1, n_utf8Decode),
     JS_CFUNC_DEF("b64enc", 1, n_b64enc), JS_CFUNC_DEF("b64dec", 1, n_b64dec),
     JS_CFUNC_DEF("gc", 0, n_gc), JS_CFUNC_DEF("memory", 0, n_memory), JS_CFUNC_DEF("ua", 0, n_ua), JS_CFUNC_DEF("pageInfo", 0, n_pageInfo),
+    JS_CFUNC_DEF("workerNew", 3, n_workerNew), JS_CFUNC_DEF("workerPost", 4, n_workerPost), JS_CFUNC_DEF("workerToParent", 3, n_workerToParent),
+    JS_CFUNC_DEF("workerClose", 1, n_workerClose), JS_CFUNC_DEF("idbShared", 0, n_idbShared), JS_CFUNC_DEF("bcPost", 3, n_bcPost),
+    JS_CFUNC_DEF("lockRequest", 4, n_lockRequest), JS_CFUNC_DEF("lockRelease", 1, n_lockRelease), JS_CFUNC_DEF("lockQuery", 0, n_lockQuery),
 };
 
 /* ---------------- modules ---------------- */
@@ -787,6 +1045,7 @@ static JSModuleDef *mod_loader(JSContext *ctx, const char *name, void *op) {
         resp_free(&r);
         return NULL;
     }
+    if (ne_debug()) fprintf(stderr, "[module] %s (%zu bytes)\n", name, r.body_len);
     JSValue fn = JS_Eval(ctx, r.body, r.body_len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     resp_free(&r);
     if (JS_IsException(fn)) return NULL;
@@ -800,7 +1059,8 @@ static JSModuleDef *mod_loader(JSContext *ctx, const char *name, void *op) {
 static char *mod_normalize(JSContext *ctx, const char *base, const char *name, void *op) {
     (void)op;
     page_t *p = P(ctx);
-    const char *b = base && strstr(base, "://") ? base : p ? p->url : "";
+    jsc *j = J(ctx);
+    const char *b = base && strstr(base, "://") ? base : j && j->worker && j->wurl ? j->wurl : p ? p->url : "";
     char *r = url_resolve(b, name);
     char *o = js_strdup(ctx, r);
     free(r);
@@ -866,34 +1126,71 @@ static long trim_timer;
 static void trim_later(void *ud, long id) { (void)ud; (void)id; trim_timer = 0; js_gc(); heap_after_gc = heap_bytes(); }
 static void schedule_trim(int ms) { if (trim_timer) loop_cancel(trim_timer); trim_timer = loop_timer(ms, trim_later, NULL, 0); }
 
-/* compiled dom.js bytecode, made once at startup in a scratch context and reused */
-static uint8_t *dom_bc; static size_t dom_bc_len;
+/* dom.js is embedded as separate parts (build/native/dom_js.c); a document context runs
+ * core+html+web+intl+idb+page+tail, a worker context core+web+intl+idb+worker+tail. Each bundle is
+ * compiled once, on first use, and its bytecode reused for every later context. */
+extern const char *const ne_js_part[];
+extern const unsigned int ne_js_part_len[];
+enum { JS_CORE, JS_HTML, JS_WEB, JS_INTL, JS_IDB, JS_PAGE, JS_WORKER, JS_TAIL };
+static const int page_parts[] = {JS_CORE, JS_HTML, JS_WEB, JS_INTL, JS_IDB, JS_PAGE, JS_TAIL, -1};
+static const int worker_parts[] = {JS_CORE, JS_WEB, JS_INTL, JS_IDB, JS_WORKER, JS_TAIL, -1};
+static uint8_t *dom_bc[2]; static size_t dom_bc_len[2];
 
-static JSContext *new_context(page_t *p) {
+static JSValue load_bundle(JSContext *ctx, int worker) {
+    if (dom_bc[worker]) return JS_ReadObject(ctx, dom_bc[worker], dom_bc_len[worker], JS_READ_OBJ_BYTECODE);
+    const int *parts = worker ? worker_parts : page_parts;
+    sbuf src = {0};
+    for (int i = 0; parts[i] >= 0; i++) { sb_add(&src, ne_js_part[parts[i]], ne_js_part_len[parts[i]]); sb_putc(&src, '\n'); }
+    JSValue fn = JS_Eval(ctx, src.p, src.n, worker ? "slimium-native:worker.js" : "slimium-native:dom.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    sb_free(&src);
+    if (JS_IsException(fn)) { report_exc(ctx); fprintf(stderr, "slimium-native: dom.js failed to compile\n"); exit(70); }
+    dom_bc[worker] = JS_WriteObject(ctx, &dom_bc_len[worker], fn, JS_WRITE_OBJ_BYTECODE);
+    return fn;
+}
+
+/* a document context for p, or (worker_of != NULL) a dedicated worker created by worker_of */
+static JSContext *new_context(page_t *p, jsc *worker_of, const char *url, const char *name, int module) {
     JSContext *ctx = JS_NewContext(rt);
     jsc *j = calloc(1, sizeof *j);
-    j->p = p; j->ctx = ctx; j->gen = ++p->js_gen;
+    j->p = p; j->ctx = ctx;
+    if (worker_of) {
+        j->worker = 1; j->module = module; j->parent = worker_of; j->wid = ++wseq;
+        j->wurl = xstrdup(url); j->wname = xstrdup(name ? name : "");
+        j->gen = p->js_gen;
+        j->wnext = WK; WK = j;
+    } else j->gen = ++p->js_gen;
     JS_SetContextOpaque(ctx, j);
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue ne = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, ne, ne_funcs, (int)(sizeof ne_funcs / sizeof ne_funcs[0]));
     JS_DefinePropertyValueStr(ctx, g, "__ne", ne, JS_PROP_CONFIGURABLE);
-    JS_FreeValue(ctx, g);
     js_enter();
-    JSValue r;
-    if (!dom_bc) {
-        JSValue fn = JS_Eval(ctx, ne_dom_js, ne_dom_js_len, "slimium-native:dom.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
-        if (JS_IsException(fn)) { report_exc(ctx); fprintf(stderr, "slimium-native: dom.js failed to compile\n"); exit(70); }
-        dom_bc = JS_WriteObject(ctx, &dom_bc_len, fn, JS_WRITE_OBJ_BYTECODE);
-        r = JS_EvalFunction(ctx, fn);
-    } else {
-        JSValue fn = JS_ReadObject(ctx, dom_bc, dom_bc_len, JS_READ_OBJ_BYTECODE);
-        r = JS_EvalFunction(ctx, fn);
-    }
+    JSValue r = JS_EvalFunction(ctx, load_bundle(ctx, worker_of != NULL));
     if (JS_IsException(r)) { report_exc(ctx); fprintf(stderr, "slimium-native: dom.js failed\n"); }
     JS_FreeValue(ctx, r);
+    ne_wasm_install(ctx);
+    if (worker_of) {
+        /* SLIM_NATIVE_WORKER_INIT=1: also run the page's addScriptToEvaluateOnNewDocument scripts
+         * in workers (debugging aid: e.g. hook an app's logger inside its workers) */
+        const char *wi = getenv("SLIM_NATIVE_WORKER_INIT");
+        JSValue a[5] = {JS_NewInt64(ctx, j->wid), JS_NewString(ctx, url), JS_NewString(ctx, j->wname), JS_NewString(ctx, module ? "module" : "classic"), JS_NewArray(ctx)};
+        if (wi && *wi && strcmp(wi, "0")) for (int i = 0; i < p->ninit; i++) JS_SetPropertyUint32(ctx, a[4], (uint32_t)i, JS_NewString(ctx, p->init_scripts[i]));
+        JS_FreeValue(ctx, call_global(ctx, "__ne_workerBoot", 5, a));
+        for (int i = 0; i < 5; i++) JS_FreeValue(ctx, a[i]);
+        if (ne_debug()) fprintf(stderr, "[worker %ld] new %s worker '%s' %s\n", j->wid, module ? "module" : "classic", j->wname, url);
+    }
+    JS_FreeValue(ctx, g);
     js_deadline = 0;
     return ctx;
+}
+
+/* forget everything a context started: timers, fetches, sockets */
+static void jsc_drop_io(jsc *j) {
+    loop_cancel_ud(j);
+    net_abort_ud(j);
+    ws_drop_ud(j);
+    for (fmap **pp = &FM; *pp;) { if ((*pp)->j == j) { fmap *f = *pp; *pp = f->next; free(f); } else pp = &(*pp)->next; }
+    for (int i = 0; i < ntm;) if (TMJ[i] == j) { TM[i] = TM[--ntm]; TMJ[i] = TMJ[ntm]; } else i++;
 }
 
 static void destroy_context(page_t *p) {
@@ -901,19 +1198,18 @@ static void destroy_context(page_t *p) {
     schedule_trim(500);
     JSContext *ctx = p->js;
     jsc *j = J(ctx);
+    workers_of_page_kill(p);
     JS_FreeValue(ctx, call_global(ctx, "__ne_unload", 0, NULL));
     js_flush_jobs();
     j->dead = 1;
-    loop_cancel_ud(j);
-    net_abort_ud(j);
-    ws_drop_ud(j);
-    for (fmap **pp = &FM; *pp;) { if ((*pp)->j == j) { fmap *f = *pp; *pp = f->next; free(f); } else pp = &(*pp)->next; }
-    for (int i = 0; i < ntm;) if (TMJ[i] == j) { TM[i] = TM[--ntm]; TMJ[i] = TMJ[ntm]; } else i++;
+    jsc_drop_io(j);
+    lk_drop_ctx(j);
     tok_fail_page(p, "Execution context was destroyed.");
     char b[160];
     snprintf(b, sizeof b, "{\"executionContextId\":%d,\"executionContextUniqueId\":\"%s.%d\"}", p->exec_id, p->id, p->exec_id);
     cdp_event_page(p, "Runtime", "Runtime.executionContextDestroyed", b);
     cdp_event_page(p, "Runtime", "Runtime.executionContextsCleared", "{}");
+    ne_wasm_ctx_free(ctx);
     JS_FreeContext(ctx);
     p->js = NULL;
     /* the jsc stays allocated (tiny) so late callbacks see dead=1; freed at exit */
@@ -961,7 +1257,7 @@ static void commit(page_t *p, const char *url, const char *body, size_t blen, co
     free(p->url); p->url = xstrdup(url);
     free(p->title); p->title = xstrdup("");
     p->loading = 1;
-    p->js = new_context(p);
+    p->js = new_context(p, NULL, NULL, NULL, 0);
     context_created(p);
     sbuf b = {0};
     sb_printf(&b, "{\"frame\":{\"id\":\"%s\",\"loaderId\":\"%s\",\"url\":", p->id, p->loader);
