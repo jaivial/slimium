@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 — 2026-12-17
+
+### Added
+- **slimium-native: WebAssembly** — own lean C11 interpreter (`native/wasm.c`), lazy `WebAssembly` JS API (zero cost when unused), sign-extension and bulk memory; bit-identical to V8 on WhatsApp's ML-KEM-1024 and url-spoof modules (#16).
+- **slimium-native: Web Workers** — dedicated workers as extra QuickJS contexts on the same event loop, structured-clone messaging with MessagePort transfer, `importScripts`, module workers, `BroadcastChannel`, a real `navigator.locks` manager, and one shared IndexedDB per origin for page and workers (#16).
+- IndexedDB rewrite: sorted indexes, cross-context readwrite ordering, delayed saves (2,000 puts with a unique index 8.4 s -> 64 ms) (#16).
+
+### Verified
+- WhatsApp Web links (QR) and loads the chat list with `--engine native`. RAM: ~6 MB for pages without workers; WhatsApp with its 4 workers ~400 MB (QuickJS compiles all functions eagerly; lazy compilation is next).
+
+### Known limits
+- No SharedWorker, service workers, OPFS, OffscreenCanvas, WebCodecs, RSA-OAEP; worker imports load synchronously.
+
 ## 0.4.0 — 2026-12-17
 
 ### Added
