@@ -51,6 +51,11 @@ static void report_exc(JSContext *ctx);
 static void schedule_trim(int ms);
 
 /* ---------------- helpers ---------------- */
+static int ne_debug(void) {
+    static int dbg = -1;
+    if (dbg < 0) { const char *e = getenv("SLIM_NATIVE_DEBUG"); dbg = e && *e && strcmp(e, "0"); }
+    return dbg;
+}
 static jsc *J(JSContext *ctx) { return JS_GetContextOpaque(ctx); }
 static page_t *P(JSContext *ctx) { jsc *j = J(ctx); return j && !j->dead ? j->p : NULL; }
 
@@ -812,11 +817,6 @@ static void worker_free_later(void *ud, long id) {
 }
 /* stop a worker: its children first, then its ports/channels, timers, fetches and sockets; the
  * context is freed on the next loop turn (the worker may be the caller: self.close()) */
-static int ne_debug(void) {
-    static int dbg = -1;
-    if (dbg < 0) { const char *e = getenv("SLIM_NATIVE_DEBUG"); dbg = e && *e && strcmp(e, "0"); }
-    return dbg;
-}
 static void worker_kill(jsc *w) {
     if (w->dead) return;
     if (ne_debug()) fprintf(stderr, "[worker %ld] terminated\n", w->wid);
@@ -1045,6 +1045,7 @@ static JSModuleDef *mod_loader(JSContext *ctx, const char *name, void *op) {
         resp_free(&r);
         return NULL;
     }
+    if (ne_debug()) fprintf(stderr, "[module] %s (%zu bytes)\n", name, r.body_len);
     JSValue fn = JS_Eval(ctx, r.body, r.body_len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     resp_free(&r);
     if (JS_IsException(fn)) return NULL;

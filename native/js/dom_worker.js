@@ -58,6 +58,7 @@ G.importScripts = function (...urls) {
     let r;
     try { r = NE.fetchSync('GET', abs, '', null); } catch (e) { r = null; }
     if (!r || r[0] < 200 || r[0] > 299) throw DOMEx("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + abs + "' failed to load.", 'NetworkError');
+    if (DEBUG) NE.log('importScripts ' + abs + ' (' + r[4].byteLength + ' bytes)');
     NE.evalScript(NE.utf8Decode(r[4]), r[2] || abs, false);
   }
 };

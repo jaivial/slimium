@@ -34,5 +34,6 @@ process tree) on the same workload, and drop-in use as cu's browser (`CU_BROWSER
   only, see docs/NATIVE.md). WebAssembly runs on our own small interpreter (`native/wasm.c`, C11, libc
   only; no vendored runtime) behind the JS API in `native/ne_wasm.c` + `native/js/wasm_api.js`, which
   is compiled only when a page first reads `WebAssembly`. Tests: `tests/native.sh`,
-  `tests/native_wasm.sh`; benchmark: `bench/native/`.
+  `tests/native_wasm.sh`, `tests/native_worker.sh` (Web Workers: a second QuickJS context per worker on the
+  same loop, see docs/NATIVE.md); benchmark: `bench/native/`.
 - `bench/` RAM benchmark (stock vs slimium). `tests/` functional tests (shell + C), `tests/cu/` cu-slim tests.

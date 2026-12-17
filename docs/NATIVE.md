@@ -45,11 +45,12 @@ slimium (CLI / MCP, unchanged)  --CDP over WebSocket-->  slimium-native (1 proce
   HTML element classes, forms (values, validation, submission), events (capture/bubble, default
   actions: links, submit, labels, checkboxes, Enter/Tab/Backspace), selectors (`:is/:not/:has/
   :nth-child(of)` ...), `innerHTML`/serialization, MutationObserver, URL, fetch/XHR/WebSocket/
-  EventSource, Blob/File/FormData/streams, localStorage/sessionStorage, IndexedDB (in memory),
+  EventSource, Blob/File/FormData/streams, localStorage/sessionStorage, IndexedDB (persisted, shared with workers),
   Cache API (in memory), WebCrypto (digest SHA-1/256/384/512, HMAC, HKDF, PBKDF2, AES-GCM/CBC/CTR),
   a small Intl, custom elements, timers/rAF, history/location, dialogs. Writing these in JS on
   the embedded engine instead of as C bindings keeps the C side small and the object model in one
   heap. It is compiled once per process to bytecode and instantiated per document.
+* **Web Workers** are further contexts on the same runtime and loop (see below).
 * **Geometry without layout**: every rendered element (not `display:none`, which honours inline
   styles, `hidden`, and the author style sheets' `display`/`visibility`/`pointer-events`) owns a
   20 px row; its box spans its subtree's rows. `getBoundingClientRect`, `elementFromPoint`,
@@ -85,10 +86,10 @@ Unsupported methods answer with a one-line error instead of pretending, e.g.
 engine: there are no pixels; use text/html/snapshot)`. Unknown methods: `'X' wasn't found`.
 
 Not available: screenshots/PDF/screencast/recording, iframes' documents (`<iframe>` elements exist,
-`contentDocument` is `null`), Web Workers, WebAssembly SIMD/threads/exceptions (see below), service workers, media playback, WebGL/
+`contentDocument` is `null`), SharedWorker, WebAssembly SIMD/threads/exceptions (see below), service workers, media playback, WebGL/
 canvas pixels (2D context calls are no-ops), `Fetch.*` interception, response bodies
-(`Network.getResponseBody`), persistent IndexedDB/Cache (in memory per document). Cookies and
-localStorage persist in the user data dir (`~/.local/share/slimium/<session>-native`).
+(`Network.getResponseBody`), persistent Cache API (in memory per document). Cookies, localStorage and
+IndexedDB persist in the user data dir (`~/.local/share/slimium/<session>-native`).
 History entries created with `pushState` are restored by reloading their URL.
 
 ## RAM (measured 2026-12-17 on this machine)
@@ -215,10 +216,83 @@ Compilation is synchronous (the promise APIs settle in a microtask). Speed: a ti
 runs ~500 M wasm instructions/s here (20 M iterations of a ~12-instruction body in 0.46 s);
 ML-KEM-1024 encapsulation takes ~5 ms.
 
+## Web Workers
+
+A dedicated worker is a **second QuickJS context on the same runtime, thread and poll loop** as
+its page: no threads, no locks, no copy of the engine. Its timers, fetches and sockets are owned
+by that context and run on the page's loop; a worker that is never created costs nothing. The
+context runs its own bundle of dom.js parts (core + web APIs + Intl + IndexedDB + `dom_worker.js`:
+no document, no layout, no page CDP), compiled once to bytecode on first use and reused.
+
+* **Global scope**: `self`, `DedicatedWorkerGlobalScope`/`WorkerGlobalScope`, `name`, a worker
+  `location` (the script URL), `postMessage`/`onmessage`/`addEventListener('message')`, `close()`,
+  `importScripts()` (synchronous fetch + eval), module workers (`{type: 'module'}`: static and
+  dynamic `import`, `import.meta.url`), `fetch`/XHR/WebSocket (with the page's cookies and UA),
+  timers, `crypto`, `WebAssembly`, `indexedDB`, `BroadcastChannel`, `navigator.locks`,
+  `MessageChannel`. No `document`/`window`/`localStorage`. Nested workers work.
+* **Messages**: `postMessage` clones synchronously into the receiving realm and is delivered as a
+  task there. Contexts share one runtime, so the clone reads the sender's objects directly: it is
+  realm-agnostic (built-ins are recognised by their brand, engine classes by a registered symbol),
+  handles cycles, Date/RegExp/Map/Set/ArrayBuffer/typed arrays/DataView/errors/Blob/File/CryptoKey,
+  rejects functions and DOM nodes (`DataCloneError`), transfers `MessagePort`s (the port's peer
+  is re-entangled with a new port in the receiving realm) and shares `WebAssembly.Module`s (the
+  compiled module is not copied). Uncaught worker errors fire `error` (an `ErrorEvent` with
+  message, filename, line) on the `Worker` object; a script that fails to load fires `error`.
+* **IndexedDB is one store per origin**: the page's realm owns the backend (databases, sorted
+  records, maintained indexes) and its workers reach the same object through the host, so a write
+  in the worker is seen by the page at once and vice versa. Everything the backend keeps is made
+  by its own functions, so a terminated worker leaves nothing of its realm behind. Readwrite
+  transactions are ordered across contexts (a transaction waits for earlier overlapping ones);
+  the key generator runs when a request executes. The databases are written to
+  `<udd>/storage/<origin hash>.json` a moment after the last write (spaced at least 10x the cost
+  of a save, 1-30 s) and when the document unloads (navigation, tab close, `slimium stop`,
+  SIGTERM); a SIGKILL can lose the last seconds of writes.
+* **`navigator.locks`** is one lock manager per origin in C, shared by pages and workers
+  (exclusive/shared, `ifAvailable`, `steal`, `signal`, `query()`); a context that dies (worker
+  terminated, document unloaded) loses its locks and its queued requests.
+* **`BroadcastChannel`** reaches every same-origin context (pages and workers) of the process.
+* `terminate()`/`close()` stop the worker at once (timers, fetches, sockets, ports, locks) and its
+  context is freed on the next loop turn; workers die with their document.
+* Not supported: `SharedWorker` (throws `NotSupportedError`), service workers, transferring
+  ArrayBuffers without a copy (they are copied), OPFS (`navigator.storage.getDirectory`),
+  `OffscreenCanvas` pixels, WebCodecs.
+* `SLIM_NATIVE_DEBUG=1` logs worker creation/termination, the modules and `importScripts` a
+  worker loads and worker console errors as `[worker N name] ...`; `SLIM_NATIVE_WORKER_INIT=1`
+  also runs the page's `Page.addScriptToEvaluateOnNewDocument` scripts in workers (to hook an
+  app's logger inside them).
+
+**What WhatsApp Web needs** (measured on its current bundles, December 2026): three or four
+dedicated workers per page: `WAWebBackendWorker` (module worker, `webworker_v4`; storage and the
+backend bridge; required: without it storage initialisation fails and WhatsApp logs out with "A
+database error occurred"), `WAWebFtsWorkerBundle` (classic, `importScripts`; full-text search;
+also required for storage init), `RSTWebWorker` (classic) and `WAMediaWasmWorkerBundle` (classic,
+3 MB of JS; media; uses OPFS, OffscreenCanvas and WebCodecs, which are missing here). It holds a
+`-kill-switch-lock` Web Lock in the backend worker for the worker's lifetime and restarts the
+worker whenever the page is granted that lock (so a stub `navigator.locks` that grants at once
+makes it restart the worker ten times); it posts a compiled `WebAssembly.Module` to the worker
+(url-spoof host checks); page and backend worker open the same IndexedDB databases. No
+SharedWorker. With all of this, the linked-device replay gets past storage initialisation, opens
+the chat socket with the stored credentials and runs the app-state and offline sync.
+
+**RAM (measured 2026-12-17, PSS of the engine process).** Workers cost nothing until a page creates
+one; a worker context with its dom.js bundle and nothing loaded is ~1 MB. WhatsApp's workers load a
+lot of code (the backend worker alone ~70 k functions: QuickJS compiles every function eagerly):
+
+| workload | before (no workers) | after |
+|---|---:|---:|
+| fixture (`bench/native/workload.py --site fixture`, median of 3, loaded) | 5.8 MB | 6.1 MB |
+| web.whatsapp.com login, bench (t+~15 s; WhatsApp had not started its workers yet), after | 73.2 MB | 73.4 MB |
+| web.whatsapp.com first visit, QR page at t+45 s with its 3 workers | 73 MB (workers fail) | 158 MB (JS heap 143 MB, 132 k functions) |
+| linked-device replay, QR page after the server refused the old device (4 workers) | logs out | 84 MB |
+| linked-device replay during app-state/offline sync (4 workers) | logs out | 193-252 MB (JS heap 125-177 MB) |
+
+The cost is WhatsApp's worker code, not the worker machinery; lazy compilation of function bodies
+in QuickJS remains the largest possible win (see above).
+
 ## Behaviour notes for agents (skill notes)
 
 * Use `--engine native` for scraping, form filling and DOM-level QA where pixels do not matter and
-  RAM does; use the default Chromium engine for screenshots, visual QA, iframes, Web Workers, wasm
+  RAM does; use the default Chromium engine for screenshots, visual QA, iframes, SharedWorker, wasm
   SIMD/threads or anything that must match Chrome rendering.
 * `shot`, `pdf`, `record`, `responsive` fail with a clear "no-render" error.
 * Dialogs (`alert/confirm/prompt`) never block: they emit `Page.javascriptDialogOpening/Closed`
@@ -239,12 +313,18 @@ ML-KEM-1024 encapsulation takes ~5 ms.
 | `SLIM_NATIVE_GC_MB` | heap growth that triggers an idle GC + trim (default 8, 0 = off) |
 | `SLIM_NATIVE_LIBSSL` | libssl to dlopen (default `libssl.so.3`) |
 | `SLIM_NATIVE_INSECURE=1` | do not verify TLS certificates |
-| `SLIM_NATIVE_DEBUG=1` | log page errors and GC passes to stderr (the session log) |
+| `SLIM_NATIVE_DEBUG=1` | log page errors, GC passes, IndexedDB opens/aborts, workers and the modules they load to stderr (the session log) |
+| `SLIM_NATIVE_WORKER_INIT=1` | also run `Page.addScriptToEvaluateOnNewDocument` scripts in workers (debugging) |
 
 ## Tests and benchmark
 
 * `tests/native.sh` (`make test-native`): 47 checks through the slimium CLI and MCP against the
   fixture server (`bench/native/fixture.py`, ports 9658/9659/8681 by default).
+* `tests/native_worker.sh` (also in `make test-native` and `make test`): 28 Web Worker checks
+  against `tests/fixtures/worker/` (ports 9661/8683 by default): round trips and structured clone,
+  importScripts, module workers, error events, failed loads, terminate/close, timers, nested
+  workers, transferred MessagePorts, BroadcastChannel, Web Locks across contexts, IndexedDB shared
+  by page and worker, workers freed with their document.
 * `tests/native_wasm.sh` (also in `make test-native` and `make test`): 26 WebAssembly checks
   against `tests/fixtures/wasm/` (ports 9660/8682 by default); `make asan-native CC=clang` builds
   `build/asan/slimium-native` (run any native suite with `SLIM_NATIVE=` pointing at it).

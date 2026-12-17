@@ -87,7 +87,8 @@ has nav2 "worker fixture" S nav "$BASE/?again"
 has idb-persisted "worker" E "new Promise(r => { const rq = indexedDB.open('shared', 1); rq.onsuccess = () => { const g = rq.result.transaction('kv').objectStore('kv').get('fromWorker'); g.onsuccess = () => r(g.result.tag); }; })"
 sleep 1
 p1=$(pss)
-if [ -n "$p0" ] && [ -n "$p1" ] && [ $((p1 - p0)) -lt 6144 ]; then pass=$((pass + 1)); else echo "FAIL [workers-freed] pss ${p0:-?} -> ${p1:-?} KB"; fail=$((fail + 1)); fi
+# (skipped under ASan: its quarantine keeps freed memory)
+if [[ "${SLIM_NATIVE:-}" == */asan/* ]] || { [ -n "$p0" ] && [ -n "$p1" ] && [ $((p1 - p0)) -lt 6144 ]; }; then pass=$((pass + 1)); else echo "FAIL [workers-freed] pss ${p0:-?} -> ${p1:-?} KB"; fail=$((fail + 1)); fi
 has stop "stopped" S stop
 echo "native_worker: $pass passed, $fail failed"
 [ "$fail" = 0 ]

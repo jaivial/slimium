@@ -175,16 +175,20 @@ function storeJSON(st) {
     recs: st.recs.map(([k, v]) => [enc(k), enc(v)]), indexes: [...st.indexes.values()].map(ix => ({name: ix.name, keyPath: ix.keyPath, unique: ix.unique, multiEntry: ix.multiEntry}))});
   return st._json;
 }
-let DIRTY = false;
+/* a save rewrites the origin's file, so while an app keeps writing (a sync) saves are spaced at
+ * least 10x their own cost apart: at most ~10% of the time goes to persistence */
+let DIRTY = false, GAP = 1000;
 function flush() {
   if (!DIRTY) return;
   DIRTY = false;
   const key = idbKey(); if (!key || !LOADED) return;
+  const t0 = Date.now();
   const out = [];
   for (const d of DBS.values()) out.push('{"name":' + JSON.stringify(d.name) + ',"version":' + d.version + ',"stores":[' + [...d.stores.values()].map(storeJSON).join(',') + ']}');
   try { NE.storageSave(key, '[' + out.join(',') + ']'); } catch (e) {}
+  GAP = Math.min(30000, Math.max(1000, (Date.now() - t0) * 10));
 }
-function saveSoon() { DIRTY = true; if (!SAVE_T) SAVE_T = setTimeout(() => { SAVE_T = 0; flush(); }, 1000); }
+function saveSoon() { DIRTY = true; if (!SAVE_T) SAVE_T = setTimeout(() => { SAVE_T = 0; flush(); }, GAP); }
 function dirty(st) { st._json = null; saveSoon(); }
 function ents(st, ix) {
   if (ix._ents) return ix._ents;
