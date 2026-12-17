@@ -42,6 +42,10 @@
 #include <time.h>
 #include <math.h>
 
+#if !defined(_WIN32)
+#include <fcntl.h>   /* slimium-native lazy compilation: spill file (pread/pwrite/fallocate) */
+#include <unistd.h>
+#endif
 #include "cutils.h"
 #include "list.h"
 #include "quickjs.h"
@@ -79,6 +83,15 @@
    without keeping the text (Function.prototype.toString falls back to the native form).
    -1 keeps everything (upstream behaviour). */
 int js_fn_source_max = -1;
+/* slimium-native patch (lazy compilation): nested functions whose source span is at least
+   this many bytes are kept as a stub (closure layout + source offset) after parsing and are
+   compiled on their first call. -1 disables it (upstream behaviour). See VENDOR.md. */
+int js_lazy_min = -1;
+/* if >= 0, the text of scripts with stubs is written to this file (pwrite, read back with
+   pread on first call) instead of being kept in memory; set by the embedder */
+int js_lazy_spill_fd = -1;
+/* counters: stubs created, stubs compiled, script text kept in memory, in the spill file */
+long js_lazy_stats[4];
 #define CONFIG_ATOMICS
 #endif
 
@@ -873,7 +886,8 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t is_lazy : 1; /* slimium-native: stub, compiled on first call (see lazy) */
+    /* XXX: 4 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -896,6 +910,30 @@ typedef struct JSFunctionBytecode {
     uint8_t *pc2line_buf;
     char *source;
 } JSFunctionBytecode;
+
+/* slimium-native lazy compilation: the script text, shared by every stub of one eval */
+typedef struct JSLazySrc {
+    int ref_count;
+    bool is_module;
+    size_t len;
+    char *buf;          /* the text in memory, or NULL if spilled or not stored yet */
+    int64_t file_off;   /* offset in js_lazy_spill_fd, -1 if not spilled */
+} JSLazySrc;
+
+typedef struct JSLazyFunc {
+    JSLazySrc *src;
+    uint32_t tok_off;   /* first token handed to js_parse_function_decl2 */
+    uint32_t src_off;   /* start of the text kept for toString (its 'ptr' argument) */
+    uint32_t len;       /* length of the function text from src_off */
+    int tok_line, tok_col;
+    uint8_t func_type;  /* JSParseFunctionEnum */
+    uint8_t func_kind;  /* func_kind argument of js_parse_function_decl2 */
+    JSValue compiled;   /* JS_UNDEFINED until the first call */
+} JSLazyFunc;
+
+/* a stub is one allocation: JSFunctionBytecode, JSLazyFunc, closure variables */
+#define JS_LAZY_OFF ((sizeof(JSFunctionBytecode) + 7) & ~(size_t)7)
+#define js_lazy_of(b) ((JSLazyFunc *)((uint8_t *)(b) + JS_LAZY_OFF))
 
 typedef struct JSBoundFunction {
     JSValue func_obj;
@@ -1275,6 +1313,8 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
                                int atom_type);
 static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
+static int js_lazy_materialize(JSContext *ctx, JSObject *p);
+static void js_lazy_src_unref(JSRuntime *rt, struct JSLazySrc *src);
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags);
@@ -7321,6 +7361,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             }
             if (b->realm)
                 mark_func(rt, &b->realm->header);
+            if (b->is_lazy)
+                JS_MarkValue(rt, js_lazy_of(b)->compiled, mark_func);
         }
         break;
     case JS_GC_OBJ_TYPE_VAR_REF:
@@ -18136,6 +18178,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+    if (unlikely(b->is_lazy)) {
+        if (js_lazy_materialize(caller_ctx, p))
+            return JS_EXCEPTION;
+        b = p->u.func.function_bytecode;
+    }
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -21181,6 +21228,9 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
 
     sf = &s->frame;
     p = JS_VALUE_GET_OBJ(func_obj);
+    if (unlikely(p->u.func.function_bytecode->is_lazy) &&
+        js_lazy_materialize(ctx, p))
+        return -1;
     b = p->u.func.function_bytecode;
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = false;
@@ -22401,6 +22451,15 @@ typedef struct JSFunctionDef {
     int source_len;
 
     JSModuleDef *module; /* != NULL when parsing a module */
+
+    /* slimium-native lazy compilation (lazy_src == NULL: always compiled) */
+    JSLazySrc *lazy_src;
+    bool lazy_rec : 1;  /* position recorded: may become a stub */
+    bool lazy_iife : 1; /* '(function' or '!function': called at once, stay compiled */
+    uint8_t lazy_kind;
+    uint32_t lazy_tok_off, lazy_src_off;
+    int lazy_tok_line, lazy_tok_col;
+    int lazy_len;
 } JSFunctionDef;
 
 typedef struct JSToken {
@@ -22448,6 +22507,9 @@ typedef struct JSParseState {
 
     /* current function code */
     JSFunctionDef *cur_func;
+    JSLazySrc *lazy_src; /* slimium-native: non NULL if functions may be compiled lazily */
+    JSFunctionDef *lazy_wrapper; /* slimium-native: top level of a lazy recompilation */
+    uint32_t lazy_base; /* slimium-native: offset of buf_start in lazy_src */
     bool is_module; /* parsing a module */
     bool allow_html_comments;
 } JSParseState;
@@ -34131,6 +34193,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
             if (vd->var_name == var_name) {
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
                     if (vd->is_const) {
+                        /* slimium-native: keep the name in the closure so that a lazy
+                           recompilation still sees the const binding */
+                        if (js_lazy_min >= 0) {
+                            capture_var(fd, vd);
+                            get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, var_name,
+                                            vd->is_const, vd->is_lexical, vd->var_kind);
+                        }
                         dbuf_putc(bc, OP_throw_error);
                         dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
                         dbuf_putc(bc, JS_THROW_VAR_RO);
@@ -34432,7 +34501,7 @@ static int resolve_scope_private_field1(JSContext *ctx,
             if (is_ref) {
                 capture_var(fd, &fd->vars[idx]);
                 idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, var_name,
-                                      true, true, JS_VAR_NORMAL);
+                                      true, true, var_kind);
                 if (idx < 0)
                     return -1;
             }
@@ -37028,6 +37097,111 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
 /* create a function object from a function definition. The function
    definition is freed. All the child functions are also created. It
    must be done this way to resolve all the variables. */
+/* slimium-native lazy compilation (see VENDOR.md). A nested function is eligible when its
+   text lives in a retained JSLazySrc and nothing in its closure needs the eval/with
+   machinery that a stub cannot reproduce. */
+static bool js_lazy_eligible(JSFunctionDef *fd)
+{
+    int i;
+
+    if (!fd->lazy_src || !fd->lazy_rec || !fd->parent || js_lazy_min < 0 ||
+        fd->lazy_len < js_lazy_min || fd->has_eval_call || fd->lazy_iife)
+        return false;
+    switch (fd->func_type) {
+    case JS_PARSE_FUNC_EXPR:
+    case JS_PARSE_FUNC_STATEMENT:
+    case JS_PARSE_FUNC_VAR:
+    case JS_PARSE_FUNC_ARROW:
+    case JS_PARSE_FUNC_METHOD:
+    case JS_PARSE_FUNC_GETTER:
+    case JS_PARSE_FUNC_SETTER:
+        break;
+    default:
+        return false;
+    }
+    for (i = 0; i < fd->closure_var_count; i++) {
+        JSAtom a = fd->closure_var[i].var_name;
+        if (a == JS_ATOM__with_ || a == JS_ATOM__var_ || a == JS_ATOM__arg_var_)
+            return false;
+        if (fd->closure_var[i].closure_type != JS_CLOSURE_LOCAL &&
+            fd->closure_var[i].closure_type != JS_CLOSURE_ARG &&
+            fd->closure_var[i].closure_type != JS_CLOSURE_REF &&
+            fd->closure_var[i].closure_type != JS_CLOSURE_GLOBAL_REF)
+            return false;
+    }
+    return true;
+}
+
+/* Build the stub: same header fields and closure layout as the real bytecode (so
+   OP_fclosure, name/length/prototype and toString work unchanged), no code, no
+   children. 'fd' (with its already created children) is freed. */
+static JSValue js_create_lazy_stub(JSContext *ctx, JSFunctionDef *fd)
+{
+    JSFunctionBytecode *b;
+    JSLazyFunc *lf;
+    int size, cv_off, lf_off;
+
+    lf_off = JS_LAZY_OFF;
+    cv_off = lf_off + sizeof(*lf);
+    size = cv_off + fd->closure_var_count * sizeof(*fd->closure_var);
+    b = js_mallocz(ctx, size);
+    if (!b) {
+        js_free_function_def(ctx, fd);
+        return JS_EXCEPTION;
+    }
+    JS_REF_COUNT(b) = 1;
+    lf = (void *)((uint8_t *)b + lf_off);
+    lf->src = fd->lazy_src;
+    lf->src->ref_count++;
+    lf->tok_off = fd->lazy_tok_off;
+    lf->src_off = fd->lazy_src_off;
+    lf->len = fd->lazy_len;
+    lf->tok_line = fd->lazy_tok_line;
+    lf->tok_col = fd->lazy_tok_col;
+    lf->func_type = fd->func_type;
+    lf->func_kind = fd->lazy_kind;
+    lf->compiled = JS_UNDEFINED;
+    b->is_lazy = 1;
+    js_lazy_stats[0]++;
+
+    b->func_name = fd->func_name;
+    fd->func_name = JS_ATOM_NULL;
+    b->filename = fd->filename;
+    fd->filename = JS_ATOM_NULL;
+    b->line_num = fd->line_num;
+    b->col_num = fd->col_num;
+    /* toString() reads the text from the lazy source (see js_function_toString) */
+    b->arg_count = fd->arg_count;
+    b->defined_arg_count = fd->defined_arg_count;
+    b->closure_var_count = fd->closure_var_count;
+    if (b->closure_var_count) {
+        b->closure_var = (void *)((uint8_t *)b + cv_off);
+        memcpy(b->closure_var, fd->closure_var,
+               b->closure_var_count * sizeof(*b->closure_var));
+    }
+    js_free(ctx, fd->closure_var);
+    fd->closure_var = NULL;
+    fd->closure_var_count = 0;
+
+    b->has_prototype = fd->has_prototype;
+    b->has_simple_parameter_list = fd->has_simple_parameter_list;
+    b->is_strict_mode = fd->is_strict_mode;
+    b->is_derived_class_constructor = fd->is_derived_class_constructor;
+    b->func_kind = fd->func_kind;
+    b->need_home_object = (fd->home_object_var_idx >= 0 ||
+                           fd->need_home_object);
+    b->new_target_allowed = fd->new_target_allowed;
+    b->super_call_allowed = fd->super_call_allowed;
+    b->super_allowed = fd->super_allowed;
+    b->arguments_allowed = fd->arguments_allowed;
+    b->backtrace_barrier = fd->backtrace_barrier;
+    b->realm = JS_DupContext(ctx);
+    add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+
+    js_free_function_def(ctx, fd); /* also frees the children in fd->cpool */
+    return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+}
+
 static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 {
     JSValue func_obj;
@@ -37107,6 +37281,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
     if (resolve_variables(ctx, fd))
         goto fail;
+
+    /* slimium-native: keep a never-called nested function as a stub */
+    if (js_lazy_eligible(fd))
+        return js_create_lazy_stub(ctx, fd);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS2
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS2)) {
@@ -37258,6 +37436,11 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
+    if (b->is_lazy) {
+        JS_FreeValueRT(rt, js_lazy_of(b)->compiled);
+        js_lazy_src_unref(rt, js_lazy_of(b)->src);
+        b->is_lazy = 0;
+    }
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
@@ -37468,6 +37651,10 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     int func_idx, lexical_func_idx = -1;
     bool has_opt_arg;
     bool create_func_var = false;
+    /* slimium-native lazy compilation: where to restart parsing this function */
+    const uint8_t *lazy_tok = s->token.ptr;
+    int lazy_tok_line = s->token.line_num, lazy_tok_col = s->token.col_num;
+    JSFunctionKindEnum lazy_kind = func_kind;
 
     is_expr = (func_type != JS_PARSE_FUNC_STATEMENT &&
                func_type != JS_PARSE_FUNC_VAR);
@@ -37533,7 +37720,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
     }
 
-    if (func_type == JS_PARSE_FUNC_VAR) {
+    if (func_type == JS_PARSE_FUNC_VAR && fd != s->lazy_wrapper) {
         if (!fd->is_strict_mode
         && func_kind == JS_FUNC_NORMAL
         &&  find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0
@@ -37582,6 +37769,23 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         *pfd = fd;
     s->cur_func = fd;
     fd->func_name = func_name;
+    if (s->lazy_src && lazy_tok >= s->buf_start && ptr >= s->buf_start &&
+        ptr <= lazy_tok) {
+        const uint8_t *q = lazy_tok;
+        fd->lazy_src = s->lazy_src;
+        fd->lazy_rec = true;
+        fd->lazy_tok_off = s->lazy_base + (lazy_tok - s->buf_start);
+        fd->lazy_src_off = s->lazy_base + (ptr - s->buf_start);
+        fd->lazy_tok_line = lazy_tok_line;
+        fd->lazy_tok_col = lazy_tok_col;
+        fd->lazy_kind = lazy_kind;
+        /* (function(){...})() and !function(){...}() run at once: keep them compiled */
+        while (q > s->buf_start && (q[-1] == ' ' || q[-1] == '\t' ||
+                                    q[-1] == '\n' || q[-1] == '\r'))
+            q--;
+        fd->lazy_iife = func_type == JS_PARSE_FUNC_EXPR && q > s->buf_start &&
+            (q[-1] == '(' || q[-1] == '!');
+    }
     /* XXX: test !fd->is_generator is always false */
     fd->has_prototype = (func_type == JS_PARSE_FUNC_STATEMENT ||
                          func_type == JS_PARSE_FUNC_VAR ||
@@ -37857,6 +38061,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
             fd->source_len = s->last_ptr - ptr;
+            fd->lazy_len = fd->source_len;
             /* slimium-native: large function sources are not kept (RAM); see VENDOR.md */
             if (js_fn_source_max >= 0 && fd->source_len > js_fn_source_max) {
                 fd->source_len = 0;
@@ -37900,6 +38105,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 
         /* save the function source code */
         fd->source_len = s->buf_ptr - ptr;
+        fd->lazy_len = fd->source_len;
         /* slimium-native: large function sources are not kept (RAM); see VENDOR.md */
         if (js_fn_source_max >= 0 && fd->source_len > js_fn_source_max) {
             fd->source_len = 0;
@@ -37959,7 +38165,9 @@ done:
         idx = cpool_add(s, JS_NULL);
         fd->parent_cpool_idx = idx;
 
-        if (is_expr) {
+        if (s->cur_func == s->lazy_wrapper) {
+            /* slimium-native lazy recompilation: the binding already exists outside */
+        } else if (is_expr) {
             /* for constructors, no code needs to be generated here */
             if (func_type != JS_PARSE_FUNC_CLASS_CONSTRUCTOR &&
                 func_type != JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR) {
@@ -38191,6 +38399,253 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->token.col_num = 1;
 }
 
+static void js_lazy_src_unref(JSRuntime *rt, JSLazySrc *src)
+{
+    if (!src || --src->ref_count != 0)
+        return;
+    if (src->buf) {
+        js_lazy_stats[2] -= src->len;
+        js_free_rt(rt, src->buf);
+    }
+    if (src->file_off >= 0) {
+        js_lazy_stats[3] -= src->len;
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE)
+        /* give the disk blocks back; the file offset itself is never reused */
+        fallocate(js_lazy_spill_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  src->file_off, src->len);
+#endif
+    }
+    js_free_rt(rt, src);
+}
+
+/* After parsing: keep the script text only if a stub refers to it, in the spill file
+   when the embedder provides one, else in memory. */
+static int js_lazy_src_store(JSContext *ctx, JSLazySrc *src, const char *input)
+{
+    static int64_t spill_end;
+    if (src->ref_count <= 1)
+        return 0;
+    if (js_lazy_spill_fd >= 0) {
+        size_t done = 0;
+        while (done < src->len) {
+            ssize_t k = pwrite(js_lazy_spill_fd, input + done, src->len - done,
+                               spill_end + done);
+            if (k <= 0)
+                break;
+            done += k;
+        }
+        if (done == src->len) {
+            src->file_off = spill_end;
+            spill_end += src->len;
+            js_lazy_stats[3] += src->len;
+            return 0;
+        }
+    }
+    src->buf = js_malloc(ctx, src->len + 1);
+    if (!src->buf)
+        return -1;
+    memcpy(src->buf, input, src->len);
+    src->buf[src->len] = '\0';
+    js_lazy_stats[2] += src->len;
+    return 0;
+}
+
+/* the text of one stub, zero terminated (js_free it) */
+static char *js_lazy_read(JSContext *ctx, JSLazyFunc *lf)
+{
+    JSLazySrc *src = lf->src;
+    char *t;
+    size_t done = 0;
+
+    if ((uint64_t)lf->src_off + lf->len > src->len) {
+        JS_ThrowInternalError(ctx, "lazy function: bad source span");
+        return NULL;
+    }
+    t = js_malloc(ctx, lf->len + 1);
+    if (!t)
+        return NULL;
+    if (src->buf) {
+        memcpy(t, src->buf + lf->src_off, lf->len);
+    } else {
+        while (done < lf->len) {
+            ssize_t k = pread(js_lazy_spill_fd, t + done, lf->len - done,
+                              src->file_off + lf->src_off + done);
+            if (k <= 0) {
+                js_free(ctx, t);
+                JS_ThrowInternalError(ctx, "lazy function: cannot read its source");
+                return NULL;
+            }
+            done += k;
+        }
+    }
+    t[lf->len] = '\0';
+    return t;
+}
+
+#ifndef QJS_DISABLE_PARSER
+/* slimium-native lazy compilation: parse the stub's text again inside a direct-eval
+   style top level whose closure variables are exactly the stub's closure variables, so
+   every free name resolves as in the first parse. The new bytecode references closure
+   variable i of the stub as JS_CLOSURE_REF i. */
+static JSValue js_lazy_compile(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSLazyFunc *lf = js_lazy_of(b);
+    JSLazySrc *src = lf->src;
+    JSParseState s1, *s = &s1;
+    JSFunctionDef *fdw, *fd = NULL;
+    JSFunctionBytecode *nb;
+    JSValue fn;
+    const char *fname;
+    char *text;
+    int i, ft;
+    JSAtom name;
+
+    if (!JS_IsUndefined(lf->compiled))
+        return lf->compiled;
+    text = js_lazy_read(ctx, lf);
+    if (!text)
+        return JS_EXCEPTION;
+    fname = NULL;
+    if (b->filename != JS_ATOM_NULL) {
+        const char *cs = JS_AtomToCString(ctx, b->filename);
+        if (!cs)
+            return JS_EXCEPTION;
+        fname = js_strdup(ctx, cs);
+        JS_FreeCString(ctx, cs);
+    } else {
+        fname = js_strdup(ctx, "");
+    }
+    if (!fname) {
+        js_free(ctx, text);
+        return JS_EXCEPTION;
+    }
+    /* parse only the function text: the token after it reads as end of input */
+    js_parse_init(ctx, s, text, lf->len, fname, lf->tok_line);
+    s->buf_ptr = (const uint8_t *)text + (lf->tok_off - lf->src_off);
+    s->lazy_base = lf->src_off;
+    s->line_num = lf->tok_line;
+    s->col_num = lf->tok_col;
+    s->mark = s->buf_ptr;
+    s->eol = s->buf_ptr - lf->tok_col;
+    s->line_start = s->buf_ptr - (lf->tok_col - 1);
+    s->is_module = src->is_module;
+    s->allow_html_comments = !s->is_module;
+    s->lazy_src = src;
+
+    fdw = js_new_function_def(ctx, NULL, true, false, fname, lf->tok_line, lf->tok_col);
+    if (!fdw)
+        goto fail1;
+    s->cur_func = fdw;
+    fdw->eval_type = JS_EVAL_TYPE_DIRECT;
+    fdw->has_this_binding = false;
+    fdw->has_arguments_binding = false;
+    fdw->new_target_allowed = b->new_target_allowed;
+    fdw->super_call_allowed = b->super_call_allowed;
+    fdw->super_allowed = b->super_allowed;
+    fdw->arguments_allowed = b->arguments_allowed;
+    fdw->is_strict_mode = b->is_strict_mode;
+    fdw->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
+    if (b->closure_var_count) {
+        fdw->closure_var = js_malloc(ctx, sizeof(fdw->closure_var[0]) * b->closure_var_count);
+        if (!fdw->closure_var)
+            goto fail;
+        fdw->closure_var_size = b->closure_var_count;
+        for (i = 0; i < b->closure_var_count; i++) {
+            JSClosureVar *cv = &fdw->closure_var[fdw->closure_var_count++];
+            *cv = b->closure_var[i];
+            cv->closure_type = JS_CLOSURE_REF;
+            cv->var_idx = i;
+            JS_DupAtom(ctx, cv->var_name);
+        }
+    }
+    push_scope(s);
+    fdw->body_scope = fdw->scope_level;
+    if (next_token(s))
+        goto fail;
+    ft = lf->func_type;
+    name = JS_ATOM_NULL;
+    s->lazy_wrapper = fdw; /* no binding is created in the wrapper */
+    if (ft == JS_PARSE_FUNC_METHOD || ft == JS_PARSE_FUNC_GETTER ||
+             ft == JS_PARSE_FUNC_SETTER)
+        name = b->func_name;
+    if (js_parse_function_decl2(s, ft, lf->func_kind, name,
+                                (const uint8_t *)text,
+                                b->line_num, b->col_num,
+                                /* 'export default function () {}' has no name */
+                                (ft == JS_PARSE_FUNC_STATEMENT && b->func_name == JS_ATOM_NULL) ?
+                                JS_PARSE_EXPORT_DEFAULT : JS_PARSE_EXPORT_NONE, &fd))
+        goto fail;
+    fd->lazy_rec = false; /* the function itself is compiled now */
+    free_token(s, &s->token);
+    fn = js_create_function(ctx, fd); /* unlinks fd from fdw */
+    js_free_function_def(ctx, fdw);
+    js_free(ctx, (void *)fname);
+    js_free(ctx, text);
+    if (JS_IsException(fn))
+        return JS_EXCEPTION;
+    nb = JS_VALUE_GET_PTR(fn);
+    for (i = 0; i < nb->closure_var_count; i++) {
+        JSClosureVar *cv = &nb->closure_var[i];
+        if ((cv->closure_type != JS_CLOSURE_REF &&
+             cv->closure_type != JS_CLOSURE_GLOBAL_REF) ||
+            cv->var_idx >= b->closure_var_count) {
+            JS_FreeValue(ctx, fn);
+            return JS_ThrowInternalError(ctx, "lazy function: closure mismatch");
+        }
+    }
+    lf->compiled = fn;
+    js_lazy_stats[1]++;
+    return fn;
+ fail:
+    free_token(s, &s->token);
+    js_free_function_def(ctx, fdw);
+ fail1:
+    js_free(ctx, (void *)fname);
+    js_free(ctx, text);
+    return JS_EXCEPTION;
+}
+
+/* switch a function object from its stub to the compiled bytecode */
+static int js_lazy_materialize(JSContext *ctx, JSObject *p)
+{
+    JSFunctionBytecode *b = p->u.func.function_bytecode, *nb;
+    JSVarRef **old_refs = p->u.func.var_refs, **refs = NULL;
+    JSValue fn;
+    int i;
+
+    fn = js_lazy_compile(b->realm, b);
+    if (JS_IsException(fn))
+        return -1;
+    nb = JS_VALUE_GET_PTR(fn);
+    if (nb->closure_var_count) {
+        refs = js_mallocz(ctx, sizeof(refs[0]) * nb->closure_var_count);
+        if (!refs)
+            return -1;
+        for (i = 0; i < nb->closure_var_count; i++) {
+            JSVarRef *vr = old_refs[nb->closure_var[i].var_idx];
+            JS_REF_COUNT(vr)++;
+            refs[i] = vr;
+        }
+    }
+    if (old_refs) {
+        for (i = 0; i < b->closure_var_count; i++)
+            free_var_ref(ctx->rt, old_refs[i]);
+        js_free(ctx, old_refs);
+    }
+    p->u.func.var_refs = refs;
+    p->u.func.function_bytecode = nb;
+    js_dup(fn);
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+    return 0;
+}
+#else
+static int js_lazy_materialize(JSContext *ctx, JSObject *p)
+{
+    JS_ThrowInternalError(ctx, "lazy function without parser");
+    return -1;
+}
+#endif
+
 static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
                                        JSValueConst this_obj,
                                        JSVarRef **var_refs, JSStackFrame *sf)
@@ -38245,11 +38700,25 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSFunctionDef *fd;
     JSModuleDef *m;
     bool is_strict_mode;
-
-    js_parse_init(ctx, s, input, input_len, filename, line);
-    skip_shebang(&s->buf_ptr, s->buf_end);
+    JSLazySrc *lazy_src = NULL;
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
+    /* slimium-native lazy compilation: stubs refer to offsets in this script's text, which
+       is stored after parsing if any stub exists (direct eval code is always compiled) */
+    if (js_lazy_min >= 0 && eval_type != JS_EVAL_TYPE_DIRECT &&
+        input_len >= 64 && input_len < UINT32_MAX) {
+        lazy_src = js_mallocz(ctx, sizeof(*lazy_src));
+        if (lazy_src) {
+            lazy_src->ref_count = 1;
+            lazy_src->is_module = (eval_type == JS_EVAL_TYPE_MODULE);
+            lazy_src->len = input_len;
+            lazy_src->file_off = -1;
+        }
+    }
+    js_parse_init(ctx, s, input, input_len, filename, line);
+    s->lazy_src = lazy_src;
+    skip_shebang(&s->buf_ptr, s->buf_end);
+
     m = NULL;
     if (eval_type == JS_EVAL_TYPE_DIRECT) {
         JSObject *p;
@@ -38269,10 +38738,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (eval_type == JS_EVAL_TYPE_MODULE) {
             JSAtom module_name = JS_NewAtom(ctx, filename);
             if (module_name == JS_ATOM_NULL)
-                return JS_EXCEPTION;
+                goto fail1;
             m = js_new_module_def(ctx, module_name);
             if (!m)
-                return JS_EXCEPTION;
+                goto fail1;
             is_strict_mode = true;
         }
     }
@@ -38324,6 +38793,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 
     /* create the function object and all the enclosed functions */
     fun_obj = js_create_function(ctx, fd);
+    if (lazy_src && js_lazy_src_store(ctx, lazy_src, input) < 0) {
+        JS_FreeValue(ctx, fun_obj);
+        fun_obj = JS_EXCEPTION;
+    }
+    js_lazy_src_unref(ctx->rt, lazy_src); /* the stubs keep their own references */
+    lazy_src = NULL;
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */
@@ -38340,6 +38815,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     return ret_val;
  fail1:
+    js_lazy_src_unref(ctx->rt, lazy_src);
     /* XXX: should free all the unresolved dependencies */
     if (m)
         js_free_module_def(ctx, m);
@@ -38869,6 +39345,11 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     uint32_t flags;
     int idx, i;
 
+    if (b->is_lazy) {
+        /* slimium-native: stubs have no bytecode; compile with js_lazy_min = -1 */
+        JS_ThrowTypeError(s->ctx, "cannot serialize a lazily compiled function");
+        return -1;
+    }
     bc_put_u8(s, BC_TAG_FUNCTION_BYTECODE);
     flags = idx = 0;
     bc_set_flags(&flags, &idx, b->has_prototype, 1);
@@ -42742,6 +43223,16 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
         /* `b->source` must be pure ASCII or UTF-8 encoded */
         if (b->source)
             return JS_NewStringLen(ctx, b->source, b->source_len);
+        /* slimium-native: a stub reads its text back, under the same size limit */
+        if (b->is_lazy && (js_fn_source_max < 0 || js_lazy_of(b)->len <= js_fn_source_max)) {
+            char *t = js_lazy_read(ctx, js_lazy_of(b));
+            JSValue r;
+            if (!t)
+                return JS_EXCEPTION;
+            r = JS_NewStringLen(ctx, t, js_lazy_of(b)->len);
+            js_free(ctx, t);
+            return r;
+        }
     }
     {
         JSValue name;
