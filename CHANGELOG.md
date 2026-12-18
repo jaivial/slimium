@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 — 2026-12-18
+
+### Added
+- **Lazy function compilation in the vendored QuickJS-ng** (`SLIM_NATIVE_LAZY`, default 64 bytes; 0/-1 = off): functions not yet called stay as stubs and compile on first call; script source spills to an unlinked temp file instead of process memory (`SLIM_NATIVE_LAZY_SPILL`). Parsing, hoisting, closures and semantics unchanged (#18).
+- `__ne_mem()` reports stub counts; error stacks are truncated and `reportError` no longer recurses when a page error handler throws (#18).
+
+### Verified
+- RAM (PSS): WhatsApp QR page with 3 workers 158.8 -> 97.9 MB (-38 %), login page 63.4 -> 34.6 MB (-45 %), logged-in chat list 334-404 -> 313-320 MB. Fixture unchanged (~6 MB). Load times unchanged (login 2.07 s; QR appears 8.9 -> 7.9 s).
+- test262 (language, annexB, built-ins; 48,687 tests) identical eager vs lazy, also with spill and under ASan+UBSan. All local suites pass.
+
+## 0.5.0 — 2026-12-17
+
 ## 0.5.0 — 2026-12-17
 
 ### Added
