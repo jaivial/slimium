@@ -480,6 +480,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     const char *udd = opt_val(c, &argc, argv, "--user-data-dir");
     const char *eng = opt_val(c, &argc, argv, "--engine");
     const char *win = opt_val(c, &argc, argv, "--window");
+    const char *cpu_quota = opt_val(c, &argc, argv, "--cpu-quota");
     int gov_on = opt_flag(&argc, argv, "--gov");
     int gov_off = opt_flag(&argc, argv, "--no-gov");
     const char *genv = getenv("SLIM_GOV");
@@ -501,6 +502,13 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
     int ww = 0, wh = 0;
     if (win && (sscanf(win, "%dx%d", &ww, &wh) != 2 || ww < 100 || wh < 100 || ww > 16384 || wh > 16384))
         return usage_err(c, "bad --window '%s' (WxH)", win);
+    if (cpu_quota && strcmp(cpu_quota, "0") && strcmp(cpu_quota, "off") &&
+        strcmp(cpu_quota, "none") && strcmp(cpu_quota, "infinity")) {
+        char *ep = NULL;
+        long v = strtol(cpu_quota, &ep, 10);
+        if (ep == cpu_quota || v < 10 || v > 6400 || (*ep && strcmp(ep, "%")))
+            return usage_err(c, "bad --cpu-quota '%s' (e.g. 200%% or off)", cpu_quota);
+    }
     const char *user_env = getenv("SLIM_USER_PROFILE");
     if (!user && user_env && *user_env) user = user_env;
     char default_user[65];
@@ -655,6 +663,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         if (lf >= 0) { dup2(lf, 1); dup2(lf, 2); }
         else if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
         closefrom(3);
+        if (cpu_quota) setenv("SLIM_CPU_QUOTA", cpu_quota, 1);
         char **sv = gov_on ? slim_scope_argv(av, getpid()) : NULL;
         if (sv) execv(sv[0], sv);
         execv(engine, av);

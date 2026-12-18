@@ -1175,16 +1175,26 @@ char **slim_scope_argv(char **av, pid_t pid) {
     if (!WIFEXITED(status) || WEXITSTATUS(status)) { free(sr); return NULL; }
     int n = 0;
     while (av[n]) n++;
-    size_t srl = strlen(sr) + 1, unl = 64;
-    char **out = malloc(sizeof *out * (size_t)(n + 8) + srl + unl);
+    const char *cq = getenv("SLIM_CPU_QUOTA");
+    if (!cq || !*cq) cq = "200%";
+    int use_cq = strcmp(cq, "0") && strcmp(cq, "off") && strcmp(cq, "none") && strcmp(cq, "infinity");
+    size_t srl = strlen(sr) + 1, unl = 64, qul = 48;
+    char **out = malloc(sizeof *out * (size_t)(n + 12) + srl + unl + qul);
     if (!out) { free(sr); return NULL; }
-    char *str = (char *)(out + n + 8), *unit = str + srl;
+    char *str = (char *)(out + n + 12), *unit = str + srl, *qprop = unit + unl;
     memcpy(str, sr, srl);
     free(sr);
     snprintf(unit, unl, "--unit=slimium-%d-%llu", (int)pid, st);
     int k = 0;
     out[k++] = str; out[k++] = "--user"; out[k++] = "--scope"; out[k++] = "--quiet"; out[k++] = "--collect";
-    out[k++] = unit; out[k++] = "--";
+    out[k++] = unit;
+    if (use_cq) {
+        size_t ql = strlen(cq);
+        snprintf(qprop, qul, "CPUQuota=%s%s", cq, (ql > 0 && cq[ql - 1] == '%') ? "" : "%");
+        out[k++] = "-p"; out[k++] = qprop;
+        out[k++] = "-p"; out[k++] = "CPUWeight=30";
+    }
+    out[k++] = "--";
     for (int i = 0; i < n; i++) out[k++] = av[i];
     out[k] = NULL;
     return out;
