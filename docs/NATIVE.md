@@ -38,8 +38,8 @@ slimium (CLI / MCP, unchanged)  --CDP over WebSocket-->  slimium-native (1 proce
 * **C11 core** (`native/*.c`, ~4,000 lines, `-Werror`): event loop, DevTools server, networking,
   HTML parsing, page lifecycle, CDP routing, the `__ne` host functions (fetch, WebSocket, timers,
   cookies, storage, crypto primitives, HTML parse into a builder).
-* **JavaScript engine**: QuickJS-ng v0.18.0, vendored unmodified except one RAM patch
-  (`native/vendor/quickjs/VENDOR.md`). It is C and MIT, ~1 MB of code; the only maintained small C
+* **JavaScript engine**: QuickJS-ng v0.18.0, vendored unmodified except two RAM patches
+  (function source limit and lazy function compilation, `native/vendor/quickjs/VENDOR.md`). It is C and MIT, ~1 MB of code; the only maintained small C
   engine that parses modern bundles (ES2023: classes, async/await, `?.`, BigInt, Proxy, modules).
 * **DOM and Web APIs** (`native/js/*.js`, ~4,700 lines) run on QuickJS: Node/Element/Document,
   HTML element classes, forms (values, validation, submission), events (capture/bubble, default
@@ -131,8 +131,54 @@ The RAM work in this engine: function source text kept only for functions <= 256
 (`SLIM_NATIVE_FN_SOURCE`), idle cycle collection + `malloc_trim` when the heap grew by 8 MB
 (`SLIM_NATIVE_GC_MB`), mmap for large buffers, bounded console/exception object handles, and a
 CSS cascade that keeps only the properties that decide visibility and hit-testing (WhatsApp's
-13 k-rule atomic sheet: 20 MB -> 1 MB). Next step with the largest expected win: lazy compilation
-of function bodies in QuickJS (compile on first call), which is engine work, not done here.
+13 k-rule atomic sheet: 20 MB -> 1 MB), and lazy function compilation (below), which removed most
+of the function cost.
+
+## Lazy function compilation
+
+QuickJS compiles every function of a script to bytecode when the script is evaluated. WhatsApp's
+page and workers hold ~132 k functions, most of which never run. The vendored engine now keeps a
+never-called nested function as a **stub** and compiles it on its first call (patch documented in
+`native/vendor/quickjs/VENDOR.md`; `SLIM_NATIVE_LAZY`, default 64 bytes, -1 = off):
+
+* The script is still parsed completely and every function's scopes are resolved as before, so
+  syntax errors, hoisting, closure capture, TDZ, strict mode, `arguments`, `this`/`new.target`/
+  `super` in arrows, private names and module bindings are decided exactly as in an eager compile.
+  Then, for an eligible nested function, the bytecode is replaced by a stub with the same header
+  (name, length, kind, flags, realm, line/column) and the same closure layout, plus the offset of
+  its text. Its child functions are dropped with it.
+* First call (`JS_CallInternal`, or the generator/async entry): the function text is parsed again
+  inside a direct-eval style top level whose closure variables are the stub's, so every free name
+  resolves to the same binding; the function object's `var_refs` are remapped to the new layout.
+  The compiled bytecode is cached on the stub for the other closures made from it.
+* Always compiled: top-level code, class constructors/static blocks/field initialisers, functions
+  with a direct `eval` or under `with`/sloppy-eval variable objects, functions shorter than
+  `SLIM_NATIVE_LAZY` bytes, `(function(){...})()` / `!function(){}()` / `(function(){}).call(...)`
+  (called right away), direct-eval code, and dom.js/wasm_api.js (their bytecode is serialized).
+* The text of a script with stubs is written to an unlinked file next to the profile
+  (`SLIM_NATIVE_LAZY_SPILL`: directory, `0` = keep it in memory; skipped on tmpfs) and read back
+  with `pread` on a first call, so it lives in the reclaimable page cache instead of the process.
+  Freed scripts punch their range out of the file. In memory it would cost its size (32 MB on
+  WhatsApp's QR page).
+* `Function.prototype.toString` of a stub reads its text back (same 256-byte limit as before).
+* `__ne_mem()` reports `lazy_stubs`, `lazy_compiled`, `lazy_src_size`, `lazy_spill_size`.
+
+**RAM (measured 2026-12-17, PSS of the engine process, same machine back to back).** Before =
+v0.5.0 (`3bdb95c`), after = this patch:
+
+| workload | before | after | change |
+|---|---:|---:|---:|
+| fixture (`workload.py --site fixture`, median of 3), loaded / after | 7.0 / 9.6 MB | 7.0 / 9.6 MB | 0 |
+| web.whatsapp.com/login (`workload.py --site whatsapp`, median of 3), loaded | 63.4 MB | 34.6 MB | -45 % |
+| same, peak / after interaction | 99.9 / 73.5 MB | 67.5 / 47.0 MB | -32 % / -36 % |
+| web.whatsapp.com first visit, QR page with its 3 workers, t+45 s (median of 3) | 158.8 MB | 93.6 MB | -41 % |
+| same, JS heap used / functions / atoms | 117.4 MB / 131 k / 178 k | 64.2 MB / 41 k / 60 k | |
+| same with `SLIM_NATIVE_LAZY_SPILL=0` (script text in memory) | 158.8 MB | 125.6 MB | -21 % |
+
+On the QR page ~110 k functions stay stubs and ~7 k are compiled on first call. **Load time**:
+`workload.py` load (navigation to ready) 2.07 s before, 2.08 s after (median); time from start to
+the QR code (`[data-ref]`) 8.9 s before, 7.9 s after (median of 3; the first parse does the same
+work, the second parse of called functions is offset by allocating far less).
 
 **WebAssembly (measured 2026-12-17, same method, median of 3).** Before = `origin/main` (f7e2ac9),
 after = this engine with WebAssembly; same machine, back to back:
@@ -286,8 +332,8 @@ lot of code (the backend worker alone ~70 k functions: QuickJS compiles every fu
 | linked-device replay, QR page after the server refused the old device (4 workers) | logs out | 84 MB |
 | linked-device replay during app-state/offline sync (4 workers) | logs out | 193-252 MB (JS heap 125-177 MB) |
 
-The cost is WhatsApp's worker code, not the worker machinery; lazy compilation of function bodies
-in QuickJS remains the largest possible win (see above).
+The cost is WhatsApp's worker code, not the worker machinery. These are eager-compilation numbers;
+with lazy compilation the QR page with its workers is 94 MB (see "Lazy function compilation").
 
 ## Behaviour notes for agents (skill notes)
 
@@ -310,6 +356,8 @@ in QuickJS remains the largest possible win (see above).
 | `SLIM_NATIVE_UA` | User-Agent (default: Chrome 143 on Linux) |
 | `SLIM_NATIVE_JS_BUDGET_MS` | longest single JS task before it is interrupted (default 30000) |
 | `SLIM_NATIVE_FN_SOURCE` | keep function source text up to N bytes for `toString()` (default 256, -1 = all) |
+| `SLIM_NATIVE_LAZY` | compile nested functions of at least N bytes on first call (default 64, -1 = compile everything when the script loads) |
+| `SLIM_NATIVE_LAZY_SPILL` | directory for the unlinked file holding the text of lazily compiled scripts (default: the user-data-dir, else `~/.cache/slimium`; `0` = keep it in memory) |
 | `SLIM_NATIVE_GC_MB` | heap growth that triggers an idle GC + trim (default 8, 0 = off) |
 | `SLIM_NATIVE_LIBSSL` | libssl to dlopen (default `libssl.so.3`) |
 | `SLIM_NATIVE_INSECURE=1` | do not verify TLS certificates |
@@ -320,6 +368,14 @@ in QuickJS remains the largest possible win (see above).
 
 * `tests/native.sh` (`make test-native`): 47 checks through the slimium CLI and MCP against the
   fixture server (`bench/native/fixture.py`, ports 9658/9659/8681 by default).
+* `tests/native_lazy.sh` (also in `make test-native` and `make test`): lazy compilation. Every
+  `tests/fixtures/lazy/*.js` (hoisting, closures, TDZ, `arguments`, generators/async, classes and
+  private names, `super`, default params, `toString`, error stacks with line/column, eval/with,
+  modules, early errors) runs eager and lazy (text in memory, in a spill file, and with the engine's
+  64-byte/256-byte limits) through `build/native_lazy_run`; outputs must be identical and stubs must
+  be created and compiled; plus one engine check (port 9667 by default). The same runner was used for
+  a differential run of test262 (language, annexB, built-ins: 48,687 tests, 0 differences, also
+  under ASan with the text spilled); test262 itself is not vendored.
 * `tests/native_worker.sh` (also in `make test-native` and `make test`): 28 Web Worker checks
   against `tests/fixtures/worker/` (ports 9661/8683 by default): round trips and structured clone,
   importScripts, module workers, error events, failed loads, terminate/close, timers, nested

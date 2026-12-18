@@ -14,7 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -764,6 +767,11 @@ FN(n_memory) {
     MF(shape_count); MF(shape_size); MF(js_func_count); MF(js_func_size); MF(js_func_code_size); MF(js_func_pc2line_size);
     MF(c_func_count); MF(array_count); MF(fast_array_elements); MF(binary_object_count); MF(binary_object_size);
 #undef MF
+    extern long js_lazy_stats[4];   /* vendored QuickJS-ng lazy-compilation patch */
+    JS_SetPropertyStr(ctx, o, "lazy_stubs", JS_NewFloat64(ctx, (double)js_lazy_stats[0]));
+    JS_SetPropertyStr(ctx, o, "lazy_compiled", JS_NewFloat64(ctx, (double)js_lazy_stats[1]));
+    JS_SetPropertyStr(ctx, o, "lazy_src_size", JS_NewFloat64(ctx, (double)js_lazy_stats[2]));
+    JS_SetPropertyStr(ctx, o, "lazy_spill_size", JS_NewFloat64(ctx, (double)js_lazy_stats[3]));
     return o;
 }
 FN(n_ua) { UNUSED_ARGS; page_t *p = P(ctx); return JS_NewString(ctx, page_ua(p)); }
@@ -1077,10 +1085,36 @@ static void rejection(JSContext *ctx, JSValueConst promise, JSValueConst reason,
     JS_FreeValue(ctx, f); JS_FreeValue(ctx, g); JS_FreeValue(ctx, a[0]);
 }
 
-extern int js_fn_source_max;   /* vendored QuickJS-ng patch, see native/vendor/quickjs/VENDOR.md */
+extern int js_fn_source_max;   /* vendored QuickJS-ng patches, see native/vendor/quickjs/VENDOR.md */
+extern int js_lazy_min, js_lazy_spill_fd;
+/* Lazy compilation keeps the text of scripts with uncompiled functions. It goes to an unlinked
+   file on disk (page cache: reclaimable, not process memory), read back with pread on a first
+   call. Directory: SLIM_NATIVE_LAZY_SPILL (0 = keep it in memory), else the user-data-dir,
+   else $XDG_CACHE_HOME/slimium or ~/.cache/slimium. tmpfs would only move it to RAM: skipped. */
+static void lazy_spill_open(void) {
+    const char *d = getenv("SLIM_NATIVE_LAZY_SPILL");
+    char dir[PATH_MAX], path[PATH_MAX + 32];
+    if (d && !strcmp(d, "0")) return;
+    if (d && *d) snprintf(dir, sizeof dir, "%s", d);
+    else if (ne_udd) snprintf(dir, sizeof dir, "%s", ne_udd);
+    else if (getenv("XDG_CACHE_HOME") && *getenv("XDG_CACHE_HOME")) snprintf(dir, sizeof dir, "%s/slimium", getenv("XDG_CACHE_HOME"));
+    else if (getenv("HOME")) snprintf(dir, sizeof dir, "%s/.cache/slimium", getenv("HOME"));
+    else return;
+    mkdir(dir, 0700);
+    struct statfs sf;
+    if (statfs(dir, &sf) == 0 && sf.f_type == TMPFS_MAGIC) return;
+    snprintf(path, sizeof path, "%s/.native-js.XXXXXX", dir);
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0) return;
+    unlink(path);
+    js_lazy_spill_fd = fd;
+}
 void js_runtime_init(void) {
     const char *fs = getenv("SLIM_NATIVE_FN_SOURCE");
     js_fn_source_max = fs && *fs ? atoi(fs) : 256;
+    const char *lz = getenv("SLIM_NATIVE_LAZY");
+    js_lazy_min = lz && *lz ? atoi(lz) : 64;
+    if (js_lazy_min >= 0) lazy_spill_open();
     rt = JS_NewRuntime();
     const char *b = getenv("SLIM_NATIVE_JS_BUDGET_MS");
     if (b && atoi(b) > 0) js_budget_ms = atoi(b);
@@ -1141,7 +1175,9 @@ static JSValue load_bundle(JSContext *ctx, int worker) {
     const int *parts = worker ? worker_parts : page_parts;
     sbuf src = {0};
     for (int i = 0; parts[i] >= 0; i++) { sb_add(&src, ne_js_part[parts[i]], ne_js_part_len[parts[i]]); sb_putc(&src, '\n'); }
+    int lazy = js_lazy_min; js_lazy_min = -1;   /* serialized below: no lazy stubs */
     JSValue fn = JS_Eval(ctx, src.p, src.n, worker ? "slimium-native:worker.js" : "slimium-native:dom.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    js_lazy_min = lazy;
     sb_free(&src);
     if (JS_IsException(fn)) { report_exc(ctx); fprintf(stderr, "slimium-native: dom.js failed to compile\n"); exit(70); }
     dom_bc[worker] = JS_WriteObject(ctx, &dom_bc_len[worker], fn, JS_WRITE_OBJ_BYTECODE);

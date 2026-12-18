@@ -29,11 +29,11 @@ process tree) on the same workload, and drop-in use as cu's browser (`CU_BROWSER
 - `src/ws.c|h`, `src/json.c|h`, `src/b64.c|h`, `src/cdp.c|h`  DevTools client. Owner: core track.
 - `src/main.c`, `src/cmd_*.c`  CLI. Owner: core track.
 - `native/` slimium-native, the opt-in no-render engine (`start --engine native`): C11 core + vendored
-  QuickJS-ng (MIT, `native/vendor/quickjs/VENDOR.md`, one documented RAM patch) + `native/js/*.js` DOM
+  QuickJS-ng (MIT, `native/vendor/quickjs/VENDOR.md`, two documented RAM patches: function source limit, lazy compilation) + `native/js/*.js` DOM
   compiled into `build/slimium-native`. TLS/AES come from the system libssl/libcrypto via dlopen (runtime
   only, see docs/NATIVE.md). WebAssembly runs on our own small interpreter (`native/wasm.c`, C11, libc
   only; no vendored runtime) behind the JS API in `native/ne_wasm.c` + `native/js/wasm_api.js`, which
-  is compiled only when a page first reads `WebAssembly`. Tests: `tests/native.sh`,
+  is compiled only when a page first reads `WebAssembly`. Tests: `tests/native.sh`, `tests/native_lazy.sh`,
   `tests/native_wasm.sh`, `tests/native_worker.sh` (Web Workers: a second QuickJS context per worker on the
   same loop, see docs/NATIVE.md); benchmark: `bench/native/`.
 - `bench/` RAM benchmark (stock vs slimium). `tests/` functional tests (shell + C), `tests/cu/` cu-slim tests.

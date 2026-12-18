@@ -640,7 +640,10 @@ static JSValue materialize(JSContext *ctx) {
     classes_init(JS_GetRuntime(ctx));
     JSValue fn;
     if (!api_bc) {
+        extern int js_lazy_min;   /* vendored QuickJS-ng patch: serialized below, no lazy stubs */
+        int lazy = js_lazy_min; js_lazy_min = -1;
         fn = JS_Eval(ctx, ne_wasm_js, ne_wasm_js_len, "slimium-native:wasm_api.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        js_lazy_min = lazy;
         if (JS_IsException(fn)) return fn;
         api_bc = JS_WriteObject(ctx, &api_bc_len, fn, JS_WRITE_OBJ_BYTECODE);
     } else fn = JS_ReadObject(ctx, api_bc, api_bc_len, JS_READ_OBJ_BYTECODE);

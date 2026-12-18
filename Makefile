@@ -20,7 +20,7 @@ LIBSRCS := src/qr.c src/crypto.c src/util.c src/json.c src/b64.c src/ws.c src/co
 HDRS := $(wildcard src/*.h)
 
 .PHONY: all test test-modules test-cu test-asan test-gov unit clean install uninstall asan asan-native bench size native test-native
-MODULE_TESTS := tests/native_wasm.sh tests/native_worker.sh tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
+MODULE_TESTS := tests/native_lazy.sh tests/native_wasm.sh tests/native_worker.sh tests/blind.sh tests/profiles.sh tests/interaction.sh tests/media.sh tests/protocol.sh tests/mcp.sh tests/emulation.sh tests/qa_unify.sh tests/otp_seo.sh tests/vault.sh tests/ask.sh tests/cu_import.sh tests/qr_unit.sh
 # NATIVE=0 skips the optional no-render engine (build/slimium-native, see docs/NATIVE.md)
 NATIVE ?= 1
 ifeq ($(NATIVE),1)
@@ -73,8 +73,14 @@ $(NATIVE_BIN): $(NATIVE_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -s -o $@ $(NATIVE_OBJS) -lm -ldl -lpthread
 test-native: all
 	bash tests/native.sh
+	bash tests/native_lazy.sh
 	bash tests/native_wasm.sh
 	bash tests/native_worker.sh
+
+# differential runner for the QuickJS lazy-compilation patch (tests/native_lazy.sh)
+LAZY_RUN := $(BUILD)/native_lazy_run
+$(LAZY_RUN): tests/native_lazy_run.c $(NATIVE_QJS:%=$(BUILD)/native/qjs/%.o)
+	$(CC) $(STD) $(WARN) -O1 -g -D_GNU_SOURCE -Inative/vendor/quickjs -o $@ $^ -lm -lpthread
 
 $(BUILD)/unit: tests/unit.c $(LIBSRCS) $(HDRS) | $(BUILD)
 	$(CC) $(STD) $(WARN) -O1 -g -Isrc -o $@ tests/unit.c $(LIBSRCS)
