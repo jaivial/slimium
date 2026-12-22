@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1143,25 +1144,45 @@ pid_t slim_gov_spawn(pid_t root, int port, const char *udd, int wait_engine) {
     return got;
 }
 
+/* Shared by all sessions of this Unix user, not one budget per harness. A
+ * dedicated child slice preserves any tighter policy on slimium.slice. */
+#define BROWSER_SLICE "slimium-browsers.slice"
+
+static void limit_affinity(void) {
+    /* User managers often lack the cpuset controller. Never widen a caller's mask. */
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof mask, &mask)) return;
+    int kept = 0;
+    for (int i = 0; i < CPU_SETSIZE; i++)
+        if (CPU_ISSET(i, &mask) && ++kept > 4) CPU_CLR(i, &mask);
+    if (kept > 4 && sched_setaffinity(0, sizeof mask, &mask))
+        fprintf(stderr, "slimium: CPU affinity: %s\n", strerror(errno));
+}
+
 char **slim_scope_argv(char **av, pid_t pid) {
     const char *e = getenv("SLIM_SCOPE");
     if (e && !strcmp(e, "0")) return NULL;
-    char cg[512];
-    if (cg_of(getpid(), cg, sizeof cg)) return NULL;         /* no cgroup v2 */
-    if (strstr(cg, "/slimium-")) return NULL;                /* already in one of ours */
+    limit_affinity();
+    char cg[512], own[64];
+    if (cg_of(getpid(), cg, sizeof cg)) return NULL;
+    /* Only skip our own re-exec. A browser forked by MCP needs a new scope. */
+    snprintf(own, sizeof own, "slimium-%d-", (int)pid);
+    if (!strncmp(path_base(cg), own, strlen(own))) return NULL;
     char *sr = find_in_path("systemd-run");
     if (!sr) return NULL;
     pst s;
     unsigned long long st = pstat(pid, &s) == 0 ? s.start : 0;
-    char probe[64];
-    snprintf(probe, sizeof probe, "--unit=slimium-probe-%d-%llu", (int)pid, st);
+    /* Set all limits in one idempotent request before starting the engine.
+     * Runtime properties survive concurrent launches, not logout. */
     pid_t c = fork();
     if (c < 0) { free(sr); return NULL; }
     if (c == 0) {
         int nul = open("/dev/null", O_RDWR);
         if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
-        char *pa[] = {sr, "--user", "--scope", "--quiet", "--collect", probe, "--", "true", NULL};
-        execv(sr, pa);
+        char *pa[] = {"systemctl", "--user", "set-property", "--runtime", BROWSER_SLICE,
+                      "CPUQuota=400%", "CPUWeight=30", "MemoryHigh=5G", "MemoryMax=6G",
+                      "MemorySwapMax=512M", NULL};
+        execvp(pa[0], pa);
         _exit(127);
     }
     int status = -1, done = 0;
@@ -1171,23 +1192,27 @@ char **slim_scope_argv(char **av, pid_t pid) {
         if (w < 0 && errno != EINTR) break;
         sleep_ms(2);
     }
-    if (!done) { kill(c, SIGKILL); waitpid(c, NULL, 0); free(sr); return NULL; }
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) { free(sr); return NULL; }
+    if (!done) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+    if (!done || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        fprintf(stderr, "slimium: user slice unavailable; inheriting parent cgroup limits\n");
+        free(sr); return NULL;
+    }
     int n = 0;
     while (av[n]) n++;
     const char *cq = getenv("SLIM_CPU_QUOTA");
     if (!cq || !*cq) cq = "200%";
     int use_cq = strcmp(cq, "0") && strcmp(cq, "off") && strcmp(cq, "none") && strcmp(cq, "infinity");
     size_t srl = strlen(sr) + 1, unl = 64, qul = 48;
-    char **out = malloc(sizeof *out * (size_t)(n + 12) + srl + unl + qul);
+    char **out = malloc(sizeof *out * (size_t)(n + 13) + srl + unl + qul);
     if (!out) { free(sr); return NULL; }
-    char *str = (char *)(out + n + 12), *unit = str + srl, *qprop = unit + unl;
+    char *str = (char *)(out + n + 13), *unit = str + srl, *qprop = unit + unl;
     memcpy(str, sr, srl);
     free(sr);
     snprintf(unit, unl, "--unit=slimium-%d-%llu", (int)pid, st);
     int k = 0;
     out[k++] = str; out[k++] = "--user"; out[k++] = "--scope"; out[k++] = "--quiet"; out[k++] = "--collect";
     out[k++] = unit;
+    out[k++] = "--slice=" BROWSER_SLICE;
     if (use_cq) {
         size_t ql = strlen(cq);
         snprintf(qprop, qul, "CPUQuota=%s%s", cq, (ql > 0 && cq[ql - 1] == '%') ? "" : "%");

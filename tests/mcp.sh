@@ -197,6 +197,19 @@ try:
     started, _ = client.payload("browser_start", {
         "port": port, "userDataDir": str(tmp / "udd"), "noGovernor": True})
     check(started["port"] == port and started["profile"] == "balanced", "browser_start assigned port/profile")
+    if os.getenv("SLIM_TEST_LIMITS") == "1":
+        def scope(pid):
+            return pathlib.Path("/sys/fs/cgroup" + pathlib.Path(f"/proc/{pid}/cgroup").read_text().strip().split("::")[1])
+        server = scope(client.p.pid)
+        engine = scope(started["pid"])
+        check(server != engine and server.parent == engine.parent and server.parent.name == "slimium-browsers.slice",
+              "MCP and noGovernor headless shell share one slice but not one scope")
+        check(len(os.sched_getaffinity(client.p.pid)) <= 4 and len(os.sched_getaffinity(started["pid"])) <= 4,
+              "MCP and engine affinity")
+        quota, period = map(int, (server.parent / "cpu.max").read_text().split())
+        check(quota == 4 * period, "shared CPU quota")
+        for name, mib in [("memory.high", 5120), ("memory.max", 6144), ("memory.swap.max", 512)]:
+            check(int((server.parent / name).read_text()) == mib * 1024**2, "shared " + name)
     status, _ = client.payload("browser_status")
     check(status["alive"] is True and status["session"] == session, "browser_status persistent session")
 

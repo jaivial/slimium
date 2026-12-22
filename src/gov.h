@@ -72,9 +72,9 @@ int slim_gov_argv_port(int argc, char **argv, const char **udd);
  * about to exec the engine (wait_engine). Returns the governor pid (> 0), 0 if SLIM_GOV=0, -1 on
  * error. The caller's own process is not otherwise affected (no fd, no child left behind). */
 pid_t slim_gov_spawn(pid_t root, int port, const char *udd, int wait_engine);
-/* argv that runs av (av[0] = absolute engine path) in its own systemd user scope without changing
- * the pid ("systemd-run --user --scope ... -- av"), after a probe that systemd-run works here.
- * NULL if SLIM_SCOPE=0, systemd-run is missing or the probe fails (then exec av unscoped).
+/* In a launch child or MCP entry only: narrow affinity, configure the shared user slice and
+ * build an argv that preserves pid and stdio via systemd-run --scope. NULL means direct exec
+ * (opt-out, already scoped, or unavailable user manager).
  * Returns one malloc'd pointer array (free once; strings point into av / static storage,
  * except the unit name which lives in the block). */
 char **slim_scope_argv(char **av, pid_t pid);

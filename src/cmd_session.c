@@ -244,6 +244,8 @@ int wrapper_main(int argc, char **argv) {
         int port = slim_gov_argv_port(wargc - 1, wargv + 1, &udd);
         slim_engine_fadvise(engine);
         slim_gov_spawn(getpid(), port, udd, 1);
+    }
+    if (!ver) {
         char **sv = slim_scope_argv(av, getpid());
         if (sv) { execv(sv[0], sv); free(sv); }   /* systemd-run gone? run unscoped */
     }
@@ -664,7 +666,7 @@ int cmd_start(ctx_t *c, int argc, char **argv) {
         else if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
         closefrom(3);
         if (cpu_quota) setenv("SLIM_CPU_QUOTA", cpu_quota, 1);
-        char **sv = gov_on ? slim_scope_argv(av, getpid()) : NULL;
+        char **sv = slim_scope_argv(av, getpid());
         if (sv) execv(sv[0], sv);
         execv(engine, av);
         _exit(127);

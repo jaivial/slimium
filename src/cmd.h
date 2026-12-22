@@ -6,7 +6,7 @@
 #include "state.h"
 #include "util.h"
 
-#define SLIM_VERSION "0.6.0"
+#define SLIM_VERSION "0.7.0"
 #define DEFAULT_TIMEOUT 30000
 
 typedef struct ctx {

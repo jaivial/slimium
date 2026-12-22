@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — 2026-12-22
+
+### Changed
+- MCP servers and launched browsers now share a per-user systemd slice: 400% CPU, 5 GiB memory high, 6 GiB memory max and 512 MiB swap. Launch affinity is restricted to up to four available logical CPUs.
+- `--no-gov`, MCP `noGovernor` and native mode retain limits. `--cpu-quota off` disables only the per-scope quota. Restart existing servers and browsers to adopt the new defaults.
+- Without a systemd user manager, only affinity applies. `SLIM_SCOPE=0` opts out of both. External browsers and processes moved by Chromium to its own app scope are not covered by the slice.
+
 ## 0.6.0 — 2026-12-18
 
 ### Added

@@ -50,19 +50,21 @@ docs/RESEARCH-structural.md §3.
    lookups by flag (slimium's `find_browser_pid`, cu) never pick it. The CDP port comes from
    `--remote-debugging-port=N` (0: `<user-data-dir>/DevToolsActivePort`; pipe or none: reclaim
    only). It exits when the browser pid dies (pid + /proc starttime, so pid reuse is safe).
-4. **Own scope, same pid**: the wrapper probes `systemd-run --user --scope --quiet --collect
-   --unit=slimium-probe-… -- true` (~17 ms), then **execs** `systemd-run --user --scope --quiet
-   --collect --unit=slimium-PID-START -- ENGINE ARGS`. With `--scope`, systemd-run moves itself
+4. **Own scope, same pid** (independent of the governor): MCP and engine launches narrow
+   affinity to up to four allowed logical CPUs, configure `slimium-browsers.slice` via
+   `systemctl --user set-property --runtime` (400% CPU, weight 30, memory high/max 5/6 GiB,
+   swap max 512 MiB), then **exec** `systemd-run --user --scope --quiet --collect
+   --slice=slimium-browsers.slice --unit=slimium-PID-START -- COMMAND ARGS`. With `--scope`, systemd-run moves itself
    into the new scope and execs the command in place. So the engine keeps the pid cu spawned (cu
    still waits on its own child), and everything it forks lands in `slimium-PID-START.scope`.
    Chromium then moves its browser process (and what it starts later) into
    `app-org.chromium.Chromium-PID.scope`; the zygotes, renderers, GPU and storage processes stay
-   in ours. The governor handles both. If systemd-run is missing or the probe fails, the engine
+   in ours. The governor handles both. If systemd-run is missing or slice setup fails, the engine
    runs unscoped. `SLIM_SCOPE=0` forces that. Unscoped, the shared cgroup (cu's, a terminal's)
    fails the foreign check and is never reclaimed; only Chromium's own app scope is.
 
 `--version` / `--product-version` exec the engine directly: no copy, no scope, no governor.
-Nothing is written to stdout or stderr. With `SLIM_GOV=0` the wrapper is exactly the old plain exec.
+`SLIM_GOV=0` skips the governor but not the scope. `SLIM_SCOPE=0` also disables affinity.
 
 ## Governor loop (1 s tick, nice 10)
 

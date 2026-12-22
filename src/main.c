@@ -1,5 +1,6 @@
 /* slimium: CLI entry, global options, dispatch, batch mode. */
 #include "cmd.h"
+#include "gov.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +88,7 @@ static int cmd_help(ctx_t *c, int argc, char **argv) {
              "  (env SLIM_CHROMIUM, SLIM_PROFILE=off|balanced|max, SLIM_WRAPPER_LOG=FILE) in its own systemd\n"
              "  scope (SLIM_SCOPE=0: no scope) with a detached memory governor (SLIM_GOV=0: none; SLIM_GOV_LOG=FILE,\n"
              "  SLIM_GOV_IDLE_MS, SLIM_GOV_IDLE_CPU, SLIM_GOV_RECLAIM_S, SLIM_GOV_GC, SLIM_GOV_HIBERNATE=K, SLIM_GOV_FADVISE).\n"
+             "  MCP and browser scopes share 400%% CPU, 6 GiB RAM and 512 MiB swap per systemd user.\n"
              "exit codes: 0 ok, 1 error, 2 usage");
     if (c->json) { sb_reset(&c->oj); out_s(c, "version", SLIM_VERSION); }
     return 0;
@@ -294,6 +296,20 @@ int main(int argc, char **argv) {
     if (n >= 1 && (!strcmp(v[0], "--version") || !strcmp(v[0], "-V"))) v[0] = "version";
     if (n >= 1 && (!strcmp(v[0], "--help") || !strcmp(v[0], "-h"))) v[0] = "help";
     if (n == 0) { v[0] = "help"; v[1] = NULL; n = 1; }
+    /* stdio MCP servers are long-lived and run CLI commands in-process. Keep
+     * their pipes and pid intact; slim_scope_argv recognizes the re-exec. */
+    if (!strcmp(v[0], "mcp")) {
+        char self_path[4096];
+        ssize_t len = readlink("/proc/self/exe", self_path, sizeof self_path - 1);
+        if (len > 0 && (size_t)len < sizeof self_path - 1) {
+            self_path[len] = 0;
+            char *original = argv[0];
+            argv[0] = self_path;
+            char **sv = slim_scope_argv(argv, getpid());
+            argv[0] = original;
+            if (sv) { execv(sv[0], sv); free(sv); }
+        }
+    }
     int is_batch = !strcmp(v[0], "batch");
     int rc = run(&c, n, v, 0);
     if (is_batch && rc == 0) { /* nothing extra */ }

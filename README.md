@@ -139,7 +139,7 @@ Exit codes: 0 ok, 1 error (one line on stderr), 2 usage error. `SLIM_DEBUG=1` tr
 
 | command | |
 |---|---|
-| `start [--profile off\|balanced\|max] [--no-webgl] [--blind] [--headful] [--user-data-dir D] [--engine PATH\|native] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; with the memory governor, own systemd scope and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
+| `start [--profile off\|balanced\|max] [--no-webgl] [--blind] [--headful] [--user-data-dir D] [--engine PATH\|native] [--window WxH] [--no-gov] [-- ARGS]` | launch detached (setsid, log file); default headless, port 9230-9361 (skips 9222, 9362-9386), data dir `~/.local/share/slimium/<session>`; own systemd scope; memory governor and private engine copy unless `--no-gov` / `SLIM_GOV=0` |
 | `stop` | Browser.close, then SIGTERM/SIGKILL of the browser's own process group; attached sessions are only forgotten |
 | `status` | alive, pid, port, browser, profile, tabs, procs/pss/rss/uss of the process tree |
 | `attach --port N` | adopt an existing browser (e.g. one cu started) as a session; never killed by `stop` |
@@ -203,12 +203,26 @@ the low-memory profile merged into the given argv — a drop-in browser for cu: 
 | `SLIM_USER_PROFILE` | named persistent website-login profile; overrides the caller's data dir |
 | `SLIM_WRAPPER_LOG=FILE` | append the final argv (shell-quoted) |
 | `SLIM_ENGINE_DIRECT=0` | do not bypass distro launcher scripts (Fedora's chromium-browser.sh adds flags and two `cat` processes; by default the sibling ELF is exec'd) |
-
-| `SLIM_GOV=0` | plain exec: no governor, no scope, no engine copy, no fadvise |
-| `SLIM_SCOPE=0` | do not wrap the engine in `systemd-run --user --scope` |
+| `SLIM_GOV=0` | no governor, private engine copy or fadvise; resource limits stay on |
+| `SLIM_CPU_QUOTA` | individual scope quota (default `200%`); `start --cpu-quota off` removes only the individual quota |
+| `SLIM_SCOPE=0` | skip affinity and new scopes; inherited limits still apply |
 | `SLIM_ENGINE_COPY=0` | use the system engine files instead of the private (reflinked) copies in `~/.cache/slimium/engines` |
 | `SLIM_ENGINE_COPY_LIBS=0` | do not use private copies of the system shared libraries (LD_LIBRARY_PATH into the copy slot; glibc never copied) |
 | `SLIM_GOV_LOG=FILE`, `SLIM_GOV_*` | governor log (JSON lines) and knobs, see docs/GOVERNOR.md |
+
+### Shared resource limits
+
+On Linux with cgroup v2 and a systemd user manager, `slimium mcp`, `slimium start`
+(including native and `--no-gov`) and `slimium-chrome` share **one budget per Unix user**.
+Starting more agent clients does not multiply it: `slimium-browsers.slice` has a 400% CPU
+quota, memory pressure at 5 GiB, a 6 GiB memory ceiling and 512 MiB of swap. At the hard
+limit the kernel may kill processes in the slice. Each launch also inherits at most the
+first four logical CPUs available to its caller. To lower aggregate limits, configure the
+parent `slimium.slice`. Inspect with `systemctl --user status slimium-browsers.slice`.
+
+Restart existing MCP clients and browser sessions to adopt this policy. Attached external
+browsers are not moved. Without systemd user scopes only the affinity restriction applies;
+full Chromium may move its main process outside the slice (see [governor](docs/GOVERNOR.md)).
 
 `--version` is passed through unchanged (engine's version line on stdout, no profile flags, no governor).
 
